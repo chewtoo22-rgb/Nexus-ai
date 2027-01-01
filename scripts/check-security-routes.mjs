@@ -5,6 +5,7 @@ const failures = [];
 const fail = (msg) => failures.push(msg);
 
 const requiredProtectedPrefixes = [
+  "/api/chat",
   "/api/documents",
   "/api/ingest",
   "/api/plugins",
@@ -67,6 +68,10 @@ for (const route of restoredRoutes) {
   if (route.public && gated(concrete)) fail(`Credential endpoint must stay public (not in AUTH_PREFIXES): ${route.path}`);
   if (!route.public && !gated(concrete)) fail(`Route not behind AUTH_PREFIXES: ${route.method} ${route.path}`);
 }
+
+// Anyone can register, so gated routes and WebSockets must check the owner's allow list, not just for a session.
+if (!/!isAllowedEmail\(env, session\.email\)\) return json\([^)]*403/.test(source)) fail("accessDenied no longer checks the allow list");
+if ((source.match(/await accessDenied\(request, env, path, rlH\); if \(denied\) return denied;/g) || []).length !== 2) fail("fetch() must call accessDenied for both the gated routes and the WebSocket upgrades");
 
 // Brute-force protection: register/login get a dedicated, tighter per-IP bucket.
 const limited = source.match(/const AUTH_RATE_LIMITED\s*=\s*\[([^\]]*)\]/);
