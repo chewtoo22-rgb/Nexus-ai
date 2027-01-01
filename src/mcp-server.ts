@@ -40,7 +40,7 @@ export function createNexusServer(env: Env, user: ConnectorUser): McpServer {
 
   server.registerTool("web_search", {
     title: "Search the web",
-    description: "Search the web and return the results page as markdown (titles, links and snippets, up to 8,000 characters).",
+    description: "Search the web and return up to 8 results as a numbered list (title, link and excerpt, up to 8,000 characters in all).",
     inputSchema: z.object({ query: z.string().trim().min(1).max(500).describe("What to search for") }),
     outputSchema: z.object(textOutput),
     annotations: { readOnlyHint: true, openWorldHint: true },

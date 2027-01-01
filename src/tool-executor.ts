@@ -25,13 +25,8 @@ const DELEGATE_PROMPTS: Record<string, string> = {
  */
 export async function executeTool(toolName: string, args: any, env: any, ctx?: any): Promise<ToolCallResult> {
   switch (toolName) {
-    case "web_search": {
-      const q = encodeURIComponent(String(args?.query || ""));
-      const page = await browserFetchMarkdown(env, `https://html.duckduckgo.com/html/?q=${q}`);
-      // DuckDuckGo answers automated traffic with a puzzle page; that is not a search result.
-      if (/bots use DuckDuckGo too|anomaly-modal/i.test(page.result)) throw toolError("The search engine refused this automated request. Try again later, or open a known page with browser_navigate.", 502);
-      return page;
-    }
+    case "web_search":
+      return await webSearch(env, String(args?.query || "").trim());
     case "browser_navigate":
       return await browserFetchMarkdown(env, args.url);
     case "browser_screenshot":
@@ -163,6 +158,35 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
     default:
       return { result: `Unknown tool: ${toolName}` };
   }
+}
+
+/** Searches through Tavily's API (1,000 free searches a month). The key is the TAVILY_API_KEY secret. */
+async function webSearch(env: any, query: string): Promise<ToolCallResult> {
+  if (!query) throw toolError("query required");
+  if (!env.TAVILY_API_KEY) throw toolError("Web search is not set up: the owner needs to add the TAVILY_API_KEY secret. browser_navigate can still open a known page.", 503);
+  let response: Response, body: any;
+  try {
+    response = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${String(env.TAVILY_API_KEY).trim()}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ query: query.slice(0, 500), search_depth: "basic", max_results: 8 }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    body = await response.json().catch(() => null);
+  } catch (error) {
+    console.error("Web search request failed:", error);
+    throw toolError("The search service did not answer. Try again in a moment.", 502);
+  }
+  if (response.status === 401) throw toolError("The search service rejected the TAVILY_API_KEY secret. The owner needs to replace it.", 502);
+  if (response.status === 429) throw toolError("Too many searches at once. Try again in a minute.", 429);
+  if (response.status === 432 || response.status === 433) throw toolError("This month's searches are used up. browser_navigate can still open a known page.", 429);
+  if (!response.ok || !Array.isArray(body?.results)) {
+    console.error("Web search failed:", response.status);
+    throw toolError("The search service returned an error. Try again in a moment.", 502);
+  }
+  const line = (value: unknown) => String(value ?? "").replace(/\s+/g, " ").trim();
+  const results = body.results.filter((r: any) => /^https?:\/\//.test(r?.url)).map((r: any, n: number) => `${n + 1}. ${line(r.title).slice(0, 200) || r.url}\n${r.url}\n${line(r.content).slice(0, 700)}`);
+  return { result: results.join("\n\n").slice(0, 8000) || "No results found." };
 }
 
 /** An error whose message is meant for the caller; `status` is what an HTTP route would answer. */

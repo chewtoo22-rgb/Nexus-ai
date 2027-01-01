@@ -167,9 +167,18 @@ test("Claude's sign-in works end to end, refreshes, and every tool answers", asy
   }
   const call = async (name, args) => { const r = await client.callTool({ name, arguments: args }); return { error: !!r.isError, text: r.content[0].text, data: r.structuredContent }; };
 
-  const search = await call("web_search", { query: "a b" });
-  assert.equal(search.data.result, "# page https://html.duckduckgo.com/html/?q=a%20b");
-  assert.deepEqual(await call("web_search", { query: "blocked" }).then((r) => [r.error, /refused/.test(r.text)]), [true, true]);
+  const search = async (query) => { const r = await call("web_search", { query }); return r.error ? `error: ${r.text}` : r.data.result; };
+  assert.match(await search("cats"), /^error: Web search is not set up/);
+  await post("/__test/tavily", "tvly-wrong");
+  assert.match(await search("cats"), /^error: The search service rejected the TAVILY_API_KEY secret/);
+  await post("/__test/tavily", "tvly-test\n");
+  assert.equal(await search("cats"), '1. About cats\nhttps://r.example/1\none two {"search_depth":"basic","max_results":8}\n\n2. https://r.example/2\nhttps://r.example/2\n');
+  assert.equal(await search("nothing"), "No results found.");
+  assert.equal((await search("long")).length, 8000);
+  for (const [query, why] of [["429", /Too many searches/], ["432", /used up/], ["433", /used up/], ["500", /returned an error/], ["garbled", /returned an error/], ["offline", /did not answer/]]) {
+    const text = await search(query);
+    assert.match(text, why, query); assert.ok(text.startsWith("error: ") && !/upstream|tvly/.test(text), query);
+  }
   assert.equal((await call("browser_navigate", { url: "https://example.com/" })).text, "# page https://example.com/");
   assert.equal((await call("browser_navigate", { url: "https://plain.example/" })).text, "plain text");
   assert.deepEqual(await call("browser_navigate", { url: "http://192.168.1.1/" }).then((r) => [r.error, r.text]), [true, "Private addresses are not allowed"]);
