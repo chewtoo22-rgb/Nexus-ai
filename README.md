@@ -62,6 +62,8 @@ Then add the address in each app and sign in with that account on the page Nexus
 - **Claude:** Connectors, **+ Add**, **Add custom connector**. Keep OAuth as the sign-in method.
 - **ChatGPT (web):** Plugins, **+**, **Add custom MCP server**. Choose OAuth.
 
+`web_search` uses [Tavily](https://tavily.com), whose free plan gives 1,000 searches a month with no card. Create a key there and add it as the secret `TAVILY_API_KEY`; until then the tool says it is not set up. The chat app's agents use the same key, and `/api/chat` needs no login, so visitors to the app can use up the month's searches too.
+
 Taking an email off the list cuts off its connected apps at once. Tools: `web_search`, `browser_navigate`, `analyze_image`, `search_knowledge`, `translate`, `create_artifact`, `get_artifact`. Each user gets 60 requests a minute.
 
 ## Deploy
