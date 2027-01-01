@@ -8,9 +8,9 @@ This is a **worker + static UI**, not a complete “AI operating system.” Seve
 
 | Surface | Status |
 |---|---|
-| Streaming chat UI (`/api/chat`) | Live (SSE `type` field + `event:` name) |
+| Streaming chat UI (`/api/chat`) | Live, **sign-in required** (SSE `type` field + `event:` name) |
 | Five agent prompts / model routing | Live |
-| Auth (register/login, PBKDF2) | Live — required for sandbox, documents, plugins, stats |
+| Auth (register/login, PBKDF2) | Live — required for chat and every other route that spends quota or holds data |
 | Rate limiting | Live on API + upgrade routes |
 | MCP connector (`/mcp`) | Seven tools for Claude, ChatGPT and other MCP clients, behind OAuth sign-in and an owner-set allow list. **No `run_code`.** |
 | Sandbox / `run_code` | Live **only with a Bearer token** |
@@ -24,7 +24,7 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 
 ## Security notes
 
-- Sandbox, documents, plugins, search, projects, artifacts, images, missions, voice, and agent websockets require `Authorization: Bearer <token>`. `/mcp` takes only its own OAuth tokens (see below).
+- Chat, sandbox, documents, plugins, search, projects, artifacts, images, missions, voice, and agent websockets require `Authorization: Bearer <token>` from an account whose email is in the `MCP_ALLOWED_EMAILS` secret. Anyone can register, so other accounts get 403 on all of them, and while the secret is unset nobody gets in. `/mcp` takes only its own OAuth tokens (see below).
 - Conversation, document, and project rows are scoped to the authenticated `user_id`. Unowned (`NULL`) legacy rows are no longer world-readable.
 - Client-supplied model IDs are allowlisted against `MODELS.chat`.
 - Chat messages are capped at 8k characters.
@@ -36,12 +36,11 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 - Text inputs are capped (titles/names 200, descriptions 2k, goals 2k, step tasks and system prompts 8k chars; at most 50 steps per mission; inline ingest 900 KB; tool args 100 KB; URLs 2048). Uploaded file names are reduced to one safe path segment.
 - Errors meant for the client keep their 4xx status and message; anything else (D1, sandbox, browser bindings) is logged and answered as a generic 500 `Internal error`.
 
-Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, anonymous `/api/chat` callers get no knowledge-base, AI Search or document-ingest tools, and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own agent Durable Object per agent type and `?id=`, so agent history and memory are never shared between users.
+Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own agent Durable Object per agent type and `?id=`, so agent history and memory are never shared between users.
 
 Known remaining gaps:
 - `/api/search` and `/api/ai-search` still query one index shared by every signed-in user (vectors carry no owner).
 - `/api/stats` is global.
-- `/api/chat` is public by design, so anyone can use the owner's Workers AI and Browser Run quota through it (100 requests an hour per IP).
 - Connector install records (`mcp_connections`) are stored per user, but nothing connects to them yet.
 - `browser_action` is unimplemented.
 
@@ -53,7 +52,7 @@ The connector address is `https://<your-worker-host>/mcp`, with no slash at the 
 
 1. Apply the migrations: `npm run db:init`.
 2. Add two **secrets** to the Worker (`npx wrangler secret put NAME`, or Settings, Variables and Secrets in the dashboard). Use secrets and not plain variables, because a deploy removes plain variables set in the dashboard.
-   - `MCP_ALLOWED_EMAILS`: your email, or several with commas. While it is unset, nobody can connect.
+   - `MCP_ALLOWED_EMAILS`: your email, or several with commas. While it is unset, nobody can connect or use the chat app.
    - `MCP_SETUP_CODE`: a random code of 24 or more letters and digits, for example from `openssl rand -hex 24`.
 3. Open `https://<your-worker-host>/setup?code=<the code>` and choose a password. The link stops working for an email once it has an account, and `/api/auth/register` refuses allowed emails, so nobody else can claim yours. You can delete `MCP_SETUP_CODE` afterwards.
 
@@ -62,9 +61,9 @@ Then add the address in each app and sign in with that account on the page Nexus
 - **Claude:** Connectors, **+ Add**, **Add custom connector**. Keep OAuth as the sign-in method.
 - **ChatGPT (web):** Plugins, **+**, **Add custom MCP server**. Choose OAuth.
 
-`web_search` uses [Tavily](https://tavily.com), whose free plan gives 1,000 searches a month with no card. Create a key there and add it as the secret `TAVILY_API_KEY`; until then the tool says it is not set up. The chat app's agents use the same key, and `/api/chat` needs no login, so visitors to the app can use up the month's searches too.
+`web_search` uses [Tavily](https://tavily.com), whose free plan gives 1,000 searches a month with no card. Create a key there and add it as the secret `TAVILY_API_KEY`; until then the tool says it is not set up. The chat app's agents use the same key.
 
-Taking an email off the list cuts off its connected apps at once. Tools: `web_search`, `browser_navigate`, `analyze_image`, `search_knowledge`, `translate`, `create_artifact`, `get_artifact`. Each user gets 60 requests a minute.
+Taking an email off the list cuts off its connected apps and its chat sign-in at once. Tools: `web_search`, `browser_navigate`, `analyze_image`, `search_knowledge`, `translate`, `create_artifact`, `get_artifact`. Each user gets 60 requests a minute.
 
 ## Deploy
 

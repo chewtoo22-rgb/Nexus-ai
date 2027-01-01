@@ -24,8 +24,11 @@ function allowedEmails(env: Env): Set<string> {
   return new Set((env.MCP_ALLOWED_EMAILS ?? "").split(",").map(normalizeEmail).filter(Boolean));
 }
 
-/** Nexus does not verify emails, so an allowed address can only be registered with the setup code, not through the public route. */
-export function isReservedEmail(env: Env, email: unknown): boolean {
+/**
+ * Whether the owner lets this email use Nexus: the connector, and every app route that spends quota (index.ts).
+ * Nexus does not verify emails, so an allowed address can only be registered with the setup code, not through the public route.
+ */
+export function isAllowedEmail(env: Env, email: unknown): boolean {
   return typeof email === "string" && allowedEmails(env).has(normalizeEmail(email));
 }
 

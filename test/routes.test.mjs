@@ -122,15 +122,17 @@ async function call(env, method, path, { body, token, ip } = {}) {
   return { status: res.status, data, headers: res.headers };
 }
 
-async function register(env, email) {
+/** Registers through the public route, then puts the email on the owner's allow list (an email already on it can't be registered there). */
+async function register(env, email, { allow = true } = {}) {
   const r = await call(env, "POST", "/api/auth/register", { body: { email, password: "correct horse battery" } });
   assert.equal(r.status, 201, JSON.stringify(r.data));
+  if (allow) env.MCP_ALLOWED_EMAILS = [env.MCP_ALLOWED_EMAILS, email].filter(Boolean).join(",");
   return r.data;
 }
 
 test("register, login, me, logout round trip", async () => {
   const env = makeEnv();
-  const reg = await register(env, "Alice@Example.com");
+  const reg = await register(env, "Alice@Example.com", { allow: false });
   assert.equal(reg.email, "alice@example.com");
   assert.ok(reg.token.length >= 32);
   const row = env.DB.raw.prepare("SELECT password_hash FROM users WHERE email = ?").get("alice@example.com");
@@ -171,6 +173,73 @@ test("login is rate limited per IP", async () => {
   assert.equal(statuses[10], 429);
   // A different IP is unaffected.
   assert.equal((await call(env, "POST", "/api/auth/login", { ip: "198.51.100.8", body: { email: "x@example.com", password: "guess-number-x" } })).status, 401);
+});
+
+// Every route that spends quota or holds data, with a body that would get past input checks.
+const GATED = [
+  ["POST", "/api/chat", { message: "hi" }], ["POST", "/api/chat", { message: "hi", stream: true }], ["POST", "/api/chat", {}],
+  ["POST", "/api/tools/execute", { tool: "web_search", args: { query: "x" } }], ["POST", "/api/code/run", { code: "print(1)" }], ["POST", "/api/sandbox/exec", { command: "ls" }],
+  ["POST", "/api/browser/markdown", { url: "https://example.com" }], ["POST", "/api/browser/screenshot", { url: "https://example.com" }],
+  ["POST", "/api/search", { query: "x" }], ["POST", "/api/ai-search", { query: "x" }], ["POST", "/api/ingest", { text: "x" }],
+  ["GET", "/api/documents"], ["GET", "/api/stats"], ["GET", "/api/projects"], ["GET", "/api/missions"], ["GET", "/api/conversations"], ["GET", "/api/artifacts"], ["GET", "/api/images/x.png"], ["GET", "/api/plugins"], ["GET", "/api/connectors"],
+];
+const upgrade = (env, path, token) => worker.fetch(new Request(`https://nexus.test${path}`, { headers: { Upgrade: "websocket", "CF-Connecting-IP": "203.0.113.252", ...(token ? { Authorization: `Bearer ${token}` } : {}) } }), env, {});
+
+/** An env that counts every call that would cost the owner something. */
+function meteredEnv() {
+  const env = makeEnv();
+  env.spent = [];
+  const agents = { idFromName: (n) => n, get: () => ({ fetch: async () => { env.spent.push("agent"); return new Response("agent"); } }) };
+  for (const b of ["NEXUS_AGENT", "BUILDER_AGENT", "RESEARCHER_AGENT", "CREATIVE_AGENT", "ANALYST_AGENT", "VOICE_AGENT"]) env[b] = agents;
+  env.AI = { run: async (model) => { env.spent.push(`ai ${model}`); return { response: "hello from the model" }; } };
+  return env;
+}
+
+test("chat and every other costly route are closed without a login, and to accounts the owner did not allow", async () => {
+  for (const list of [undefined, "", "owner@example.com"]) {
+    const env = meteredEnv();
+    const stranger = await register(env, "stranger@example.com", { allow: false });
+    env.MCP_ALLOWED_EMAILS = list;
+    globalThis.__sandboxCalls.length = 0;
+    for (const [method, path, body] of GATED) {
+      assert.equal((await call(env, method, path, { body })).status, 401, `signed out: ${method} ${path}`);
+      assert.equal((await call(env, method, path, { body, token: "x".repeat(72) })).status, 401, `made-up token: ${method} ${path}`);
+      assert.equal((await call(env, method, path, { body, token: stranger.token })).status, 403, `stranger: ${method} ${path}`);
+    }
+    for (const path of ["/voice", "/api/agent/nexus", "/api/agent/builder?id=x"]) {
+      assert.equal((await upgrade(env, path)).status, 401, `signed out: ${path}`);
+      assert.equal((await upgrade(env, path, stranger.token)).status, 403, `stranger: ${path}`);
+      assert.equal((await upgrade(env, `${path}${path.includes("?") ? "&" : "?"}token=${stranger.token}`)).status, 403, `stranger, token in address: ${path}`);
+    }
+    assert.deepEqual(env.spent, []);
+    assert.equal(env.BROWSER.calls.length, 0);
+    assert.equal(globalThis.__sandboxCalls.length, 0);
+    // What stays open: status, the model list, and the account's own session.
+    for (const path of ["/api/health", "/api/models"]) assert.equal((await call(env, "GET", path)).status, 200, path);
+    assert.equal((await call(env, "GET", "/api/auth/me", { token: stranger.token })).status, 200);
+    assert.equal((await call(env, "POST", "/api/auth/logout", { token: stranger.token })).status, 200);
+  }
+});
+
+test("an allowed account can chat until it signs out or comes off the list", async () => {
+  const env = meteredEnv();
+  await register(env, "Owner@Example.com");
+  const login = async () => (await call(env, "POST", "/api/auth/login", { body: { email: "owner@example.com", password: "correct horse battery" } })).data.token;
+  const chat = (token, stream = true) => call(env, "POST", "/api/chat", { token, body: { message: "hi", stream } });
+  const token = await login();
+  const streamed = await chat(token);
+  assert.equal(streamed.status, 200);
+  assert.match(streamed.headers.get("Content-Type"), /event-stream/);
+  assert.match(streamed.data, /hello from the model/);
+  assert.equal((await chat(token, false)).data, "agent");
+  for (const path of ["/voice", "/api/agent/nexus"]) assert.equal((await upgrade(env, path, token)).status, 200, path);
+
+  assert.equal((await call(env, "POST", "/api/auth/logout", { token })).status, 200);
+  assert.equal((await chat(token)).status, 401);
+  const again = await login();
+  assert.equal((await chat(again)).status, 200);
+  env.MCP_ALLOWED_EMAILS = "someone-else@example.com";
+  assert.equal((await chat(again)).status, 403);
 });
 
 test("connectors are scoped to the installing user", async () => {
@@ -274,7 +343,7 @@ test("project delete is owner-only", async () => {
 
 test("register race on the same email answers 409, not a SQL error", async () => {
   const env = makeEnv();
-  await register(env, "race@example.com");
+  await register(env, "race@example.com", { allow: false });
   // Simulate a second request that passed registerUser's lookup before the first one inserted.
   const prepare = env.DB.prepare;
   env.DB.prepare = (sql) => (/^SELECT id FROM users WHERE email/.test(sql) ? { bind: () => ({ first: async () => null }) } : prepare(sql));
@@ -389,7 +458,7 @@ test("internal errors are a generic 500; prototype keys are not agents", async (
     assert.equal(r.status, 400, path);
   }
   for (const agent of ["hasOwnProperty", "constructor", "__proto__", "toString"]) {
-    const c = await call(env, "POST", "/api/chat", { body: { message: "hi", agent } });
+    const c = await call(env, "POST", "/api/chat", { token: a.token, body: { message: "hi", agent } });
     assert.equal(c.status, 400, agent);
     assert.deepEqual(c.data, { error: "Unknown agent" });
     const ws = await worker.fetch(new Request(`https://nexus.test/api/agent/${agent}`, { headers: { Upgrade: "websocket", Authorization: `Bearer ${a.token}`, "CF-Connecting-IP": "203.0.113.253" } }), env, {});
