@@ -1,7 +1,7 @@
 import { NexusAgent, BuilderAgent, ResearcherAgent, CreativeAgent, AnalystAgent } from "./agents";
 import { RAGWorkflow } from "./workflows";
 import { NexusMCP } from "./mcp-server";
-import { handleConnector, isConnectorPath } from "./mcp-auth";
+import { handleConnector, isConnectorPath, isReservedEmail } from "./mcp-auth";
 import { NexusVoiceAgent } from "./voice";
 import { MODELS, AGENT_MODELS } from "./models";
 import { executeTool, markdownFromQuickAction } from "./tool-executor";
@@ -17,7 +17,7 @@ import { Sandbox } from "@cloudflare/sandbox";
 import { createMission, getMission, listMissions, setMissionStatus, addMissionStep, setStepStatus, normalizeAgent, type MissionStatus } from "./missions";
 
 export { NexusAgent, BuilderAgent, ResearcherAgent, CreativeAgent, AnalystAgent, RAGWorkflow, NexusMCP, NexusVoiceAgent, Sandbox };
-export interface Env { AI: Ai; BROWSER: Fetcher; VECTORIZE: VectorizeIndex; DB: D1Database; BUCKET: R2Bucket; CACHE: KVNamespace; SESSIONS: KVNamespace; AI_SEARCH: any; NEXUS_AGENT: DurableObjectNamespace; BUILDER_AGENT: DurableObjectNamespace; RESEARCHER_AGENT: DurableObjectNamespace; CREATIVE_AGENT: DurableObjectNamespace; ANALYST_AGENT: DurableObjectNamespace; NEXUS_MCP: DurableObjectNamespace; OAUTH_KV: KVNamespace; MCP_LIMITER?: RateLimit; /** Secret: comma-separated emails of the Nexus accounts that may use the MCP connector. Unset means nobody. */ MCP_ALLOWED_EMAILS?: string; VOICE_AGENT: DurableObjectNamespace; SANDBOX: DurableObjectNamespace<Sandbox>; RAG_WORKFLOW: Workflow; DOC_QUEUE: Queue<any>; ASSETS: Fetcher; }
+export interface Env { AI: Ai; BROWSER: Fetcher; VECTORIZE: VectorizeIndex; DB: D1Database; BUCKET: R2Bucket; CACHE: KVNamespace; SESSIONS: KVNamespace; AI_SEARCH: any; NEXUS_AGENT: DurableObjectNamespace; BUILDER_AGENT: DurableObjectNamespace; RESEARCHER_AGENT: DurableObjectNamespace; CREATIVE_AGENT: DurableObjectNamespace; ANALYST_AGENT: DurableObjectNamespace; NEXUS_MCP: DurableObjectNamespace; OAUTH_KV: KVNamespace; MCP_LIMITER?: RateLimit; /** Secret: comma-separated emails of the Nexus accounts that may use the MCP connector. Unset means nobody. */ MCP_ALLOWED_EMAILS?: string; /** Secret of 24 or more characters: opens /setup?code=..., where an allowed email gets its password. */ MCP_SETUP_CODE?: string; VOICE_AGENT: DurableObjectNamespace; SANDBOX: DurableObjectNamespace<Sandbox>; RAG_WORKFLOW: Workflow; DOC_QUEUE: Queue<any>; ASSETS: Fetcher; }
 const AGENT_MAP = { nexus: "NEXUS_AGENT", sirius: "ANALYST_AGENT", ana: "BUILDER_AGENT", nova: "RESEARCHER_AGENT", creative: "CREATIVE_AGENT", builder: "BUILDER_AGENT", researcher: "RESEARCHER_AGENT", analyst: "ANALYST_AGENT" } as const;
 const AGENT_PROMPTS: Record<string, string> = { nexus: "You are Nexus, a frontier-grade AI.", sirius: "You are Sirius, Mission Control and the primary orchestrator.", ana: "You are Ana, the autonomous Builder Agent.", nova: "You are Nova, the autonomous Research Agent.", creative: "You are the Creative Agent.", builder: "You are Ana, the autonomous Builder Agent.", researcher: "You are Nova, the autonomous Research Agent.", analyst: "You are Sirius, Mission Control and the primary orchestrator." };
 const AUTH_PREFIXES = ["/api/sandbox", "/api/code/", "/api/tools/execute", "/api/documents", "/api/ingest", "/api/plugins", "/api/connectors", "/api/auth/me", "/api/auth/logout", "/api/stats", "/api/missions", "/api/conversations", "/api/artifacts", "/api/images/", "/api/search", "/api/ai-search", "/api/projects", "/api/browser/"];
@@ -72,6 +72,7 @@ async function handleApi(request: Request, env: Env, path: string, url: URL, ok:
   if (path === "/api/auth/register" && request.method === "POST") {
     const { email, password } = await parseJson<any>(request);
     if (typeof email !== "string" || typeof password !== "string" || !email || !password) return ok({ error: "email and password required" }, 400);
+    if (isReservedEmail(env, email)) return ok({ error: "This email can only be set up with its setup link" }, 403);
     // Two registrations racing past registerUser's lookup hit users.email UNIQUE; answer 409, not the raw SQL error.
     const s = await registerUser(env, email, password).catch((e: unknown) => { throw /UNIQUE/i.test(String((e as Error)?.message)) ? Object.assign(new Error("Email already registered"), { status: 409 }) : e; });
     return json({ token: s.token, userId: s.userId, email: s.email, expiresAt: s.expiresAt }, 201, { ...rlH, "Cache-Control": "no-store" });

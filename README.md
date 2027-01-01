@@ -52,12 +52,10 @@ Known remaining gaps:
 The connector address is `https://<your-worker-host>/mcp`, with no slash at the end. Before the first connection, once:
 
 1. Apply the migrations: `npm run db:init`.
-2. Create your Nexus account (the password needs 10 characters or more). The leading space keeps it out of most shells' history:
-   ```bash
-    curl https://<your-worker-host>/api/auth/register -H 'Content-Type: application/json' -d '{"email":"you@example.com","password":"your password"}'
-   ```
-   If it answers `Email already registered` and that wasn't you, use another address: Nexus does not verify emails.
-3. Only after that, add that email as a **secret** named `MCP_ALLOWED_EMAILS` (`npx wrangler secret put MCP_ALLOWED_EMAILS`, or in the dashboard under the Worker's Settings, Variables and Secrets). Separate several with commas. Use a secret and not a plain variable, because a deploy removes plain variables set in the dashboard. While it is unset, nobody can connect.
+2. Add two **secrets** to the Worker (`npx wrangler secret put NAME`, or Settings, Variables and Secrets in the dashboard). Use secrets and not plain variables, because a deploy removes plain variables set in the dashboard.
+   - `MCP_ALLOWED_EMAILS`: your email, or several with commas. While it is unset, nobody can connect.
+   - `MCP_SETUP_CODE`: a random code of 24 or more letters and digits, for example from `openssl rand -hex 24`.
+3. Open `https://<your-worker-host>/setup?code=<the code>` and choose a password. The link stops working for an email once it has an account, and `/api/auth/register` refuses allowed emails, so nobody else can claim yours. You can delete `MCP_SETUP_CODE` afterwards.
 
 Then add the address in each app and sign in with that account on the page Nexus opens:
 

@@ -228,6 +228,40 @@ test("the official client discovers, registers and signs in by itself", async ()
   await client.close();
 });
 
+test("the setup link lets only its holder claim an allowed email, once", async () => {
+  const CODE = "0123456789abcdef0123456789abcdef", NEW = "new@example.com", PW = `quote " and \\ slash`;
+  const open = (code, body, from) => body
+    ? post(`/setup?code=${code}`, new URLSearchParams(body), { "Content-Type": "application/x-www-form-urlencoded", ...(from ? { "X-Test-IP": from } : {}) })
+    : fetch(`${base}/setup?code=${code}`, { headers: { "Sec-Fetch-Mode": "navigate", Accept: "text/html", "X-Test-IP": from } });
+  const good = { email: NEW, password: PW, repeat: PW };
+  await allow(`${OWNER},${NEW}`);
+  assert.equal((await open("", good)).status, 404, "off while no code is set");
+  await post("/__test/code", "short");
+  assert.equal((await open("short", good)).status, 404, "a short code stays off");
+  await post("/__test/code", CODE);
+  assert.equal((await open("wrong", good)).status, 404);
+  assert.equal((await post("/api/auth/register", JSON.stringify({ email: "New@example.com", password: PASSWORD }))).status, 403);
+
+  const shown = await open(CODE, null, "198.18.1.1");
+  assert.equal(shown.status, 200);
+  const html = await shown.text();
+  assert.match(html, /Choose your Nexus password/);
+  assert.match(html, /value="new@example\.com"/);
+  assert.ok(!html.includes(OWNER), "an email that has an account is not offered");
+
+  for (const bad of [{ ...good, email: "stranger2@example.com" }, { ...good, password: "short", repeat: "short" }, { ...good, repeat: "something else" }]) assert.equal((await open(CODE, bad)).status, 400);
+  assert.equal((await open(CODE, good)).status, 201);
+  assert.equal((await post("/api/auth/login", JSON.stringify({ email: NEW, password: PW }))).status, 200);
+  const again = await open(CODE, { ...good, password: "another password", repeat: "another password" });
+  assert.match(await again.text(), /already set up/);
+  assert.equal((await post("/api/auth/login", JSON.stringify({ email: NEW, password: "another password" }))).status, 401);
+
+  const guesses = [];
+  for (let i = 0; i < 11; i++) guesses.push((await open("guess" + i, null, "198.18.2.2")).status);
+  assert.deepEqual(guesses, [...Array(10).fill(404), 429]);
+  await allow(OWNER);
+});
+
 test("taking an account off the list cuts off tokens it already has", async () => {
   const { access_token } = await signIn(CLAUDE);
   assert.equal((await rpc(access_token)).status, 200);
