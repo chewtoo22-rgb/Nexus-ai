@@ -46,8 +46,9 @@ export default {
     // Test control: change the allow list, or seed rows, without a redeploy.
     if (url.pathname === "/__test/sql") { const { sql, params } = await request.json<any>(); return Response.json((await env.DB.prepare(sql).bind(...params).all()).results); }
     if (url.pathname === "/__test/allow") { await env.CACHE.put("test:allow", await request.text()); return new Response("ok"); }
+    if (url.pathname === "/__test/code") { await env.CACHE.put("test:code", await request.text()); return new Response("ok"); }
     const headers = new Headers(request.headers);
     if (headers.get("X-Test-IP")) headers.set("CF-Connecting-IP", headers.get("X-Test-IP")!);
-    return worker.fetch(new Request(request, { headers }), { ...env, ...fakes, MCP_ALLOWED_EMAILS: (await env.CACHE.get("test:allow")) ?? undefined }, ctx);
+    return worker.fetch(new Request(request, { headers }), { ...env, ...fakes, MCP_ALLOWED_EMAILS: (await env.CACHE.get("test:allow")) ?? undefined, MCP_SETUP_CODE: (await env.CACHE.get("test:code")) ?? undefined }, ctx);
   },
 };

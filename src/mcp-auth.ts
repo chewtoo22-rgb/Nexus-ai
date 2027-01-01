@@ -1,9 +1,10 @@
 import { AuthorizationError, CimdFetchError, OAuthAuthorizationServer, OAuthResourceServer, insufficientScope, type AuthRequest, type ConsentDescription } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
-import { normalizeEmail, verifyCredentials } from "./auth";
+import { normalizeEmail, registerUser, verifyCredentials } from "./auth";
 import type { Env } from "./index";
 import { createNexusServer, type ConnectorUser } from "./mcp-server";
 import { checkRateLimit } from "./rate-limit";
+import { timingSafeEqual } from "./security";
 
 /**
  * The /mcp connector and the OAuth 2.1 sign-in that Claude and ChatGPT require in front of it.
@@ -16,11 +17,16 @@ const SCOPES = [SCOPE, "offline_access"];
 const DAY = 24 * 60 * 60;
 
 export function isConnectorPath(path: string): boolean {
-  return path === "/mcp" || path.startsWith("/mcp/") || path === "/authorize" || path.startsWith("/oauth/") || path.startsWith("/.well-known/oauth-");
+  return path === "/mcp" || path.startsWith("/mcp/") || path === "/authorize" || path === "/setup" || path.startsWith("/oauth/") || path.startsWith("/.well-known/oauth-");
 }
 
 function allowedEmails(env: Env): Set<string> {
   return new Set((env.MCP_ALLOWED_EMAILS ?? "").split(",").map(normalizeEmail).filter(Boolean));
+}
+
+/** Nexus does not verify emails, so an allowed address can only be registered with the setup code, not through the public route. */
+export function isReservedEmail(env: Env, email: unknown): boolean {
+  return typeof email === "string" && allowedEmails(env).has(normalizeEmail(email));
 }
 
 function buildConnector(origin: string) {
@@ -68,6 +74,7 @@ function connectorFor(origin: string) {
 
 export async function handleConnector(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
+  if (url.pathname === "/setup") return setup(request, env, url);
   const { authServer, resourceServer } = connectorFor(url.origin);
   if (url.pathname === "/mcp" || url.pathname.startsWith("/mcp/") || url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
     return resourceServer.fetch(request, env, ctx);
@@ -135,16 +142,64 @@ async function authorize(request: Request, env: Env, authServer: OAuthAuthorizat
   }
 }
 
+/**
+ * One-time account setup: a link carrying the MCP_SETUP_CODE secret lets the owner pick a password for an allowed email.
+ * It stops working for an email once that email has an account, and is off while either secret is unset.
+ */
+async function setup(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== "GET" && request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
+  try {
+    if (!(await underAuthLimit(request, env, "setup"))) return message("Too many attempts", "Wait 15 minutes and open the link again.", 429);
+    const expected = env.MCP_SETUP_CODE ?? "";
+    const given = url.searchParams.get("code") ?? "";
+    const encoder = new TextEncoder();
+    if (expected.length < 24 || !timingSafeEqual(encoder.encode(given), encoder.encode(expected))) return message("This setup link does not work", "It may be incomplete or already replaced. Ask for a new one.", 404);
+    const open: string[] = [];
+    for (const email of allowedEmails(env)) if (!(await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first())) open.push(email);
+    if (!open.length) return message("Your login is already set up", `Add ${url.origin}/mcp as a custom connector in Claude or ChatGPT, then sign in with your email and password.`, 200);
+    if (request.method === "GET") return html(setupPage(open, ""), 200);
+
+    const form = await request.formData().catch(() => new FormData());
+    const email = form.get("email");
+    const password = form.get("password");
+    if (typeof email !== "string" || !open.includes(email)) return html(setupPage(open, "Pick one of the emails listed."), 400);
+    if (typeof password !== "string" || password.length < 10 || password.length > 200) return html(setupPage(open, "Use 10 to 200 characters for the password."), 400);
+    if (password !== form.get("repeat")) return html(setupPage(open, "The two passwords are different."), 400);
+    await registerUser(env, email, password);
+    return message("Your login is ready", `Add ${url.origin}/mcp as a custom connector in Claude or ChatGPT, then sign in with this email and password.`, 201);
+  } catch (error) {
+    console.error("Connector setup failed:", error);
+    return message("Something went wrong", "Nexus could not create the login. Try again in a moment.", 500);
+  }
+}
+
 const esc = (value: string) => value.replace(/[&<>"']/g, (char) => `&#${char.charCodeAt(0)};`);
 
-const STYLE = `:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(900px 600px at 50% -20%,#21145c88,transparent 65%),#070a12;color:#f4f7fb;font:15px/1.55 Inter,ui-sans-serif,system-ui,sans-serif}main{width:min(420px,100%);background:#0d1220;border:1px solid #202a3d;border-radius:20px;padding:28px;box-shadow:0 24px 80px #0008}.orb{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#7c5cff,#22d3ee);margin-bottom:18px}h1{font-size:21px;line-height:1.3;margin:0 0 10px}p{margin:0 0 14px;color:#a9b5c8}b{color:#f4f7fb;overflow-wrap:anywhere}label{display:block;margin:14px 0 6px;font-weight:600}input{width:100%;padding:12px;border-radius:11px;border:1px solid #2c3850;background:#070a12;color:inherit;font:inherit}input:focus-visible,button:focus-visible{outline:2px solid #22d3ee;outline-offset:2px}.row{display:flex;gap:10px;margin-top:22px}button{flex:1;padding:12px;border-radius:11px;border:1px solid #2c3850;background:#111827;color:inherit;font:600 15px/1.2 inherit;font-family:inherit;cursor:pointer}button.go{background:#6a48f5;border-color:#6a48f5;color:#fff}.error{color:#ffb4c0;border:1px solid #fb718566;background:#fb718514;border-radius:11px;padding:10px 12px}`;
+const STYLE = `:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(900px 600px at 50% -20%,#21145c88,transparent 65%),#070a12;color:#f4f7fb;font:15px/1.55 Inter,ui-sans-serif,system-ui,sans-serif}main{width:min(420px,100%);background:#0d1220;border:1px solid #202a3d;border-radius:20px;padding:28px;box-shadow:0 24px 80px #0008}.orb{width:38px;height:38px;border-radius:12px;background:linear-gradient(135deg,#7c5cff,#22d3ee);margin-bottom:18px}h1{font-size:21px;line-height:1.3;margin:0 0 10px}p{margin:0 0 14px;color:#a9b5c8}b{color:#f4f7fb;overflow-wrap:anywhere}label{display:block;margin:14px 0 6px;font-weight:600}input,select{width:100%;padding:12px;border-radius:11px;border:1px solid #2c3850;background:#070a12;color:inherit;font:inherit}input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid #22d3ee;outline-offset:2px}.row{display:flex;gap:10px;margin-top:22px}button{flex:1;padding:12px;border-radius:11px;border:1px solid #2c3850;background:#111827;color:inherit;font:600 15px/1.2 inherit;font-family:inherit;cursor:pointer}button.go{background:#6a48f5;border-color:#6a48f5;color:#fff}.error{color:#ffb4c0;border:1px solid #fb718566;background:#fb718514;border-radius:11px;padding:10px 12px}`;
 
 function page(title: string, body: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>${esc(title)}</title><style>${STYLE}</style></head><body><main><div class="orb" aria-hidden="true"></div>${body}</main></body></html>`;
 }
 
 function message(title: string, text: string, status: number): Response {
-  return new Response(page(title, `<h1>${esc(title)}</h1><p>${esc(text)}</p>`), { status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", "Referrer-Policy": "no-referrer" } });
+  return html(page(title, `<h1>${esc(title)}</h1><p>${esc(text)}</p>`), status);
+}
+
+function html(body: string, status: number): Response {
+  return new Response(body, { status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'", "Referrer-Policy": "no-referrer" } });
+}
+
+function setupPage(emails: string[], error: string): string {
+  const field = emails.length === 1
+    ? `<input id="email" name="email" type="email" autocomplete="username" readonly value="${esc(emails[0])}">`
+    : `<select id="email" name="email">${emails.map((email) => `<option>${esc(email)}</option>`).join("")}</select>`;
+  return page("Set up Nexus AI", `<h1>Choose your Nexus password</h1>
+<p>You'll use this email and password once in each app, when you connect Claude or ChatGPT to your Nexus tools.</p>
+${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
+<form method="post"><label for="email">Email</label>${field}
+<label for="password">Password, 10 characters or more</label><input id="password" name="password" type="password" autocomplete="new-password" minlength="10" maxlength="200" required>
+<label for="repeat">Password again</label><input id="repeat" name="repeat" type="password" autocomplete="new-password" minlength="10" maxlength="200" required>
+<div class="row"><button class="go">Create my login</button></div></form>`);
 }
 
 /** Client names and addresses come from whoever registered the client, so every value is escaped. */

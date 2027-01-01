@@ -9,7 +9,7 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     // Without this, a browser opening /authorize gets the chat page (the single-page fallback) and connector sign-in never starts.
-    "run_worker_first": ["/api/*", "/voice", "/mcp", "/mcp/*", "/authorize", "/oauth/*", "/.well-known/*"]
+    "run_worker_first": ["/api/*", "/voice", "/mcp", "/mcp/*", "/authorize", "/setup", "/oauth/*", "/.well-known/*"]
   },
   "ai": { "binding": "AI" },
   "browser": { "binding": "BROWSER", "remote": true },
