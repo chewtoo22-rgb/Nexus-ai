@@ -29,12 +29,6 @@ export const AGENT_MODELS = {
 
 export const EMBED_DIMENSIONS = 1024;
 
-const CHAT_MODEL_IDS = new Set<string>(Object.values(MODELS.chat));
-
-export function isAllowedChatModel(id: string | undefined | null): boolean {
-  return typeof id === "string" && CHAT_MODEL_IDS.has(id);
-}
-
 // Workers AI answers in two shapes: older models return `{ response, tool_calls }`,
 // newer ones (DeepSeek V4.1, GLM 5.3, Gemma 4, Qwen 3.8) return an OpenAI-style
 // `{ choices: [{ message: { content, tool_calls } }] }`. Read either.
@@ -43,9 +37,4 @@ export function aiResponseText(result: unknown): string {
   if (typeof r?.response === "string") return r.response;
   const content = r?.choices?.[0]?.message?.content;
   return typeof content === "string" ? content : "";
-}
-
-export function aiToolCalls(result: unknown): any[] | undefined {
-  const r = result as any;
-  return r?.tool_calls || r?.toolCalls || r?.choices?.[0]?.message?.tool_calls;
 }

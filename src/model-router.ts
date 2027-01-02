@@ -70,6 +70,13 @@ export function resolveChatModel(input: {
   };
 }
 
+/** The model that takes over when `failed` does not answer: the agent's fallback, or its primary if the fallback is what failed. */
+export function fallbackModel(agentValue: unknown, failed: string, hasImages = false): string {
+  const policy = AGENT_MODELS[normalizeAgentKey(agentValue)];
+  const candidates: string[] = [policy.fallback, policy.primary, policy.fast, MODELS.chat.multimodal];
+  return candidates.find((m) => m !== failed && (!hasImages || isVisionCapableModel(m))) ?? MODELS.chat.fast;
+}
+
 export function modelCatalog(): string[] {
   return [...CHAT_MODELS].sort();
 }

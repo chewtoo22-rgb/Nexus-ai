@@ -71,10 +71,3 @@ export class TurnGuard {
     return `UNTRUSTED ${mark} START (${tool})\n${result}\nUNTRUSTED ${mark} END`;
   }
 }
-
-/** The plain text of a chat message whose content may be a string or a list of parts. */
-export function messageText(message: any): string {
-  const content = message?.content;
-  if (typeof content === "string") return content;
-  return Array.isArray(content) ? content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n") : "";
-}

@@ -16,37 +16,45 @@ type WorkflowStepLike = {
   do<T>(name: string, callback: () => Promise<T>): Promise<T>;
 };
 
+/** Chunks embedded and stored in one workflow step. Workers AI takes at most 100 texts per call. */
+const CHUNKS_PER_STEP = 50;
+
+/**
+ * Indexes an uploaded document. Steps pass only numbers to each other, because the engine allows 1 MiB per step result
+ * and the text or the vectors of a larger document are more than that; each step reads the document again instead.
+ */
 export class RAGWorkflow extends WorkflowEntrypoint<Env, RAGParams> {
   async run(event: WorkflowEventLike<RAGParams>, step: WorkflowStepLike): Promise<void> {
-    const { documentId, source, sourceKey, title, userId } = event.payload;
-    const content = await step.do("fetch-document", async () => {
-      if (source === "r2") {
-        const obj = await this.env.BUCKET.get(sourceKey);
-        return obj ? await obj.text() : "";
+    const { documentId, sourceKey, title, userId } = event.payload;
+    const setStatus = (status: "indexed" | "failed", chunks: number) => this.env.DB.prepare("UPDATE documents SET status = ?, chunk_count = ? WHERE id = ?").bind(status, chunks, documentId).run();
+    const readChunks = async () => {
+      const obj = await this.env.BUCKET.get(sourceKey);
+      return obj ? chunkText(await obj.text(), 1000, 200) : [];
+    };
+    try {
+      const total = await step.do("count-chunks", async () => (await readChunks()).length);
+      if (!total) throw new Error("The document is empty or its file is missing.");
+      for (let from = 0; from < total; from += CHUNKS_PER_STEP) {
+        await step.do(`index-chunks-${from}`, async () => {
+          const chunks = (await readChunks()).slice(from, from + CHUNKS_PER_STEP);
+          const r = await this.env.AI.run(MODELS.embeddings.primary, { text: chunks });
+          const embeddings: number[][] = (r as any).data ?? [];
+          if (embeddings.length !== chunks.length) throw new Error(`Got ${embeddings.length} embeddings for ${chunks.length} chunks.`);
+          await this.env.VECTORIZE.insert(embeddings.map((values, i) => ({
+            id: `${documentId}-${from + i}`,
+            values,
+            namespace: userId,
+            metadata: { documentId, title: title ?? "", chunkIndex: from + i, text: chunks[i] },
+          })));
+          return chunks.length;
+        });
       }
-      return "";
-    });
-    if (!content) {
-      await this.env.DB.prepare("UPDATE documents SET status = 'failed' WHERE id = ?").bind(documentId).run();
-      return;
+      await step.do("update-status", async () => { await setStatus("indexed", total); });
+    } catch (error) {
+      // The step retries are used up by now.
+      console.error(`Indexing document ${documentId} failed:`, error);
+      await step.do("mark-failed", async () => { await setStatus("failed", 0); });
     }
-    const chunks = await step.do("chunk-text", async () => chunkText(content, 1000, 200));
-    const embeddings = await step.do("generate-embeddings", async () => {
-      const r = await this.env.AI.run(MODELS.embeddings.primary, { text: chunks });
-      return (r as any).data ?? [];
-    });
-    await step.do("insert-vectors", async () => {
-      const vectors = embeddings.map((vec: number[], i: number) => ({
-        id: `${documentId}-${i}`,
-        values: vec,
-        namespace: userId,
-        metadata: { documentId, title: title ?? "", chunkIndex: i, text: chunks[i] },
-      }));
-      for (let i = 0; i < vectors.length; i += 100) await this.env.VECTORIZE.insert(vectors.slice(i, i + 100));
-    });
-    await step.do("update-status", async () => {
-      await this.env.DB.prepare("UPDATE documents SET status = 'indexed', chunk_count = ? WHERE id = ?").bind(chunks.length, documentId).run();
-    });
   }
 }
 
