@@ -75,6 +75,42 @@ export async function authenticateRequest(request: Request, env: any): Promise<S
   return token ? getSession(env, token) : null;
 }
 
+/** The accounts the owner lets in (the MCP_ALLOWED_EMAILS secret). Unset means nobody. */
+export function allowedEmails(env: any): Set<string> {
+  return new Set(String(env.MCP_ALLOWED_EMAILS ?? "").split(",").map(normalizeEmail).filter(Boolean));
+}
+
+/** Whether the owner lets this email use Nexus: the connector, and every app route that spends quota (index.ts). */
+export function isAllowedEmail(env: any, email: unknown): boolean {
+  return typeof email === "string" && allowedEmails(env).has(normalizeEmail(email));
+}
+
+const SESSION_HEADER = "X-Nexus-Session";
+
+/** Hands a WebSocket to an agent object together with the session that opened it. Headers of these names sent by the client are replaced. */
+export function withSession(request: Request, session: Session): Request {
+  const headers = new Headers(request.headers);
+  headers.set("X-Nexus-User-Id", session.userId);
+  headers.set(SESSION_HEADER, session.token);
+  return new Request(request, { headers });
+}
+
+/** Keeps the session token with the connection on the server, so sessionStillValid can check it again later. */
+export function bindSession(conn: any, request: Request): string | null {
+  const userId = request.headers.get("X-Nexus-User-Id");
+  const token = request.headers.get(SESSION_HEADER);
+  if (!userId || !token) return null;
+  conn.setState({ userId, token });
+  return userId;
+}
+
+/** A socket outlives the request that opened it: false once its session is signed out or expired, or its account is off the list. */
+export async function sessionStillValid(env: any, conn: any): Promise<boolean> {
+  const bound = conn.state as { userId?: string; token?: string } | null;
+  const session = bound?.token ? await getSession(env, bound.token) : null;
+  return !!session && session.userId === bound?.userId && isAllowedEmail(env, session.email);
+}
+
 export async function requireUser(request: Request, env: any): Promise<Session> {
   const session = await authenticateRequest(request, env);
   if (!session) {

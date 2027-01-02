@@ -2,8 +2,6 @@ const BLOCKED_HOSTS = new Set([
   "localhost",
   "127.0.0.1",
   "0.0.0.0",
-  "::1",
-  "[::1]",
   "169.254.169.254",
   "metadata.google.internal",
   "metadata.internal",
@@ -20,23 +18,39 @@ function isPrivateIPv4(host: string): boolean {
   if (a === 192 && b === 168) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
   return false;
 }
 
-/**
- * Extracts IPv4 address from IPv6-mapped IPv4 address (e.g., ::ffff:192.0.2.1).
- * @param host IPv6 host string
- * @returns Extracted IPv4 address or null if not a mapped IPv4
- */
-function mappedIPv4(host: string): string | null {
-  const match = host.match(/^(?:::|0:0:0:0:0:)ffff:(.+)$/i);
-  if (!match) return null;
-  if (match[1].includes(".")) return match[1];
-  const parts = match[1].split(":");
-  if (parts.length !== 2 || parts.some((part) => !/^[0-9a-f]{1,4}$/i.test(part))) return null;
-  const high = parseInt(parts[0], 16);
-  const low = parseInt(parts[1], 16);
-  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+/** The eight 16-bit groups of an IPv6 address, or null when the text is not one. */
+export function parseIPv6(text: string): number[] | null {
+  if (!text.includes(":")) return null;
+  const v4 = text.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const [a, b, c, d] = v4.slice(2).map(Number);
+    if ([a, b, c, d].some((n) => n > 255)) return null;
+    text = `${v4[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const [head, tail = []] = halves.map((half) => (half ? half.split(":") : []));
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  return groups.every((g) => /^[0-9a-f]{1,4}$/i.test(g)) ? groups.map((g) => parseInt(g, 16)) : null;
+}
+
+/** Local, link-local and multicast IPv6, and every form that carries a private IPv4 address inside it. */
+function isPrivateIPv6(groups: number[]): boolean {
+  const [first] = groups;
+  if ((first & 0xfe00) === 0xfc00 || (first & 0xff80) === 0xfe80 || first >= 0xff00) return true;
+  const embedded = (high: number, low: number) => isPrivateIPv4(`${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`);
+  // ::a.b.c.d (also :: and ::1), ::ffff:a.b.c.d and ::ffff:0:a.b.c.d
+  if (groups.slice(0, 4).every((g) => g === 0) && [0, 0xffff].includes(groups[4]) && [0, 0xffff].includes(groups[5])) return embedded(groups[6], groups[7]);
+  if (first === 0x64 && groups[1] === 0xff9b) return groups[2] !== 0 || embedded(groups[6], groups[7]); // NAT64
+  if (first === 0x2002) return embedded(groups[1], groups[2]); // 6to4
+  return false;
 }
 
 /**
@@ -68,17 +82,13 @@ export function assertPublicHttpUrl(raw: unknown): URL {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw clientError("Only http(s) URLs are allowed");
   }
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (BLOCKED_HOSTS.has(host) || BLOCKED_HOSTS.has(url.hostname.toLowerCase())) {
+  // "localhost." is the same host as "localhost", so the trailing dot goes before any comparison.
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  if (!host || BLOCKED_HOSTS.has(host) || [".local", ".internal", ".localhost"].some((suffix) => host.endsWith(suffix))) {
     throw clientError("URL host is not allowed");
   }
-  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".localhost")) {
-    throw clientError("URL host is not allowed");
-  }
-  const firstIPv6Group = host.includes(":") ? parseInt(host.split(":")[0], 16) : NaN;
-  const embeddedIPv4 = mappedIPv4(host);
-  const isUniqueLocal = Number.isFinite(firstIPv6Group) && (firstIPv6Group & 0xfe00) === 0xfc00;
-  if (isPrivateIPv4(host) || (embeddedIPv4 !== null && isPrivateIPv4(embeddedIPv4)) || isUniqueLocal || host.startsWith("fe80") || host === "::" || host === "0:0:0:0:0:0:0:1") {
+  const ipv6 = parseIPv6(host);
+  if (isPrivateIPv4(host) || (ipv6 && isPrivateIPv6(ipv6)) || (host.includes(":") && !ipv6)) {
     throw clientError("Private addresses are not allowed");
   }
   return url;

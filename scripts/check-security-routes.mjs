@@ -69,11 +69,16 @@ for (const route of restoredRoutes) {
   if (!route.public && !gated(concrete)) fail(`Route not behind AUTH_PREFIXES: ${route.method} ${route.path}`);
 }
 
-// Anyone can register, so gated routes and WebSockets must check the owner's allow list, not just for a session.
+// An account alone is not enough, so gated routes and WebSockets must check the owner's allow list, not just for a session.
 if (!/!isAllowedEmail\(env, session\.email\)\) return json\([^)]*403/.test(source)) fail("accessDenied no longer checks the allow list");
 if ((source.match(/await accessDenied\(request, env, path, rlH\); if \(denied\) return denied;/g) || []).length !== 2) fail("fetch() must call accessDenied for both the gated routes and the WebSocket upgrades");
 
-// Brute-force protection: register/login get a dedicated, tighter per-IP bucket.
+// Voice and agent objects belong to one user; images are served to their owner only; accounts come only from the setup link.
+if (/_AGENT\.idFromName\("/.test(source)) fail("An agent object is shared between users");
+if (!/customMetadata\?\.userId !== user\.userId/.test(source)) fail("/api/images no longer checks who owns the file");
+if (/registerUser\(/.test(source)) fail("src/index.ts creates accounts: only the setup link may");
+
+// Brute-force protection: register/login get a dedicated, tighter bucket per network.
 const limited = source.match(/const AUTH_RATE_LIMITED\s*=\s*\[([^\]]*)\]/);
 for (const p of ["/api/auth/register", "/api/auth/login"]) {
   if (!limited || !limited[1].includes(`"${p}"`)) fail(`Auth rate limit does not cover ${p}`);

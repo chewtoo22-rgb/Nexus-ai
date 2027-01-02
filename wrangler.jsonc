@@ -28,6 +28,7 @@
       { "name": "ANALYST_AGENT", "class_name": "AnalystAgent" },
       { "name": "NEXUS_MCP", "class_name": "NexusMCP" },
       { "name": "VOICE_AGENT", "class_name": "NexusVoiceAgent" },
+      { "name": "RATE_LIMITER", "class_name": "RateLimiter" },
       { "name": "SANDBOX", "class_name": "Sandbox" }
     ]
   },
@@ -36,7 +37,8 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["NexusAgent", "BuilderAgent", "ResearcherAgent", "CreativeAgent", "AnalystAgent"] },
     { "tag": "v2", "new_sqlite_classes": ["NexusMCP", "NexusVoiceAgent"] },
-    { "tag": "v3", "new_sqlite_classes": ["Sandbox"] }
+    { "tag": "v3", "new_sqlite_classes": ["Sandbox"] },
+    { "tag": "v4", "new_sqlite_classes": ["RateLimiter"] }
   ],
   "observability": {
     "enabled": true,

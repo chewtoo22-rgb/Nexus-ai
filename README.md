@@ -24,22 +24,24 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 
 ## Security notes
 
-- Chat, sandbox, documents, plugins, search, projects, artifacts, images, missions, voice, and agent websockets require `Authorization: Bearer <token>` from an account whose email is in the `MCP_ALLOWED_EMAILS` secret. Anyone can register, so other accounts get 403 on all of them, and while the secret is unset nobody gets in. `/mcp` takes only its own OAuth tokens (see below).
+- Chat, sandbox, documents, plugins, search, projects, artifacts, images, missions, voice, and agent websockets require `Authorization: Bearer <token>` from an account whose email is in the `MCP_ALLOWED_EMAILS` secret. Other accounts get 403 on all of them, and while the secret is unset nobody gets in. Agent and voice sockets check the login again on every message, so signing out or coming off the list ends them too. `/mcp` takes only its own OAuth tokens (see below).
 - Conversation, document, and project rows are scoped to the authenticated `user_id`. Unowned (`NULL`) legacy rows are no longer world-readable.
 - Client-supplied model IDs are allowlisted against `MODELS.chat`.
-- Chat messages are capped at 8k characters.
-- R2 object keys are sanitized before fetch.
-- Browser/fetch tools reject localhost, link-local, and RFC1918 targets.
-- `/api/auth/register` and `/api/auth/login` are the only public credential routes; they share a tighter per-IP bucket (10 requests / 15 min) on top of the global API limit. Every other `/api/auth/*`, `/api/connectors*`, `/api/plugins*`, `/api/sandbox/*`, `/api/code/run`, `/api/tools/execute` and `/api/browser/*` route needs a Bearer token.
+- Chat messages are capped at 8k characters, over HTTP, agent sockets and voice. Agent sockets and voice also have hourly limits per user.
+- Text that agents read (web pages, search results, images, documents) is marked as untrusted for the model. Once an agent has read some while answering a message, it can only open addresses that the user gave or that appear in what it read, and it cannot run code if it has also read private data.
+- R2 object keys are sanitized before fetch. `/api/images/*` serves only files the tools made, and only to the user they were made for.
+- Browser/fetch tools reject localhost, link-local, and RFC1918 targets, including IPv6 addresses that carry one.
+- Accounts are made only with the setup link (below). `/api/auth/register` always answers 403.
+- `/api/auth/register` and `/api/auth/login` are the only public credential routes; they share a tighter bucket per network (10 requests / 15 min; one IPv4 address or one IPv6 /64) on top of the global API limit. Sign-ins are also limited to 30 an hour per email from networks that account has not signed in from before. The counts live in the `RateLimiter` Durable Object, so simultaneous requests are counted one by one. Every other `/api/auth/*`, `/api/connectors*`, `/api/plugins*`, `/api/sandbox/*`, `/api/code/run`, `/api/tools/execute` and `/api/browser/*` route needs a Bearer token.
 - Installed connectors (`mcp_connections`, migration `0005`) and installed plugins (`plugins`, migration `0006`) are read and changed only `WHERE user_id = ?`. Built-in plugins are read-only. Legacy rows with `NULL` `user_id` are no longer visible to anyone.
 - `/api/sandbox/read|write` paths are confined to `/workspace` (no `..`, NUL or backslashes); each user gets their own sandbox.
 - Text inputs are capped (titles/names 200, descriptions 2k, goals 2k, step tasks and system prompts 8k chars; at most 50 steps per mission; inline ingest 900 KB; tool args 100 KB; URLs 2048). Uploaded file names are reduced to one safe path segment.
 - Errors meant for the client keep their 4xx status and message; anything else (D1, sandbox, browser bindings) is logged and answered as a generic 500 `Internal error`.
 
-Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). In chat, `search_knowledge` returns only chunks from the caller's own documents, and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own agent Durable Object per agent type and `?id=`, so agent history and memory are never shared between users.
+Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). `/api/search` and `search_knowledge` return only chunks from the caller's own documents, which are indexed in a Vectorize namespace per user (documents indexed before this have to be uploaded again), and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own voice Durable Object, and their own agent Durable Object per agent type and `?id=`, so voice conversations, agent history and memory are never shared between users.
 
 Known remaining gaps:
-- `/api/search` and `/api/ai-search` still query one index shared by every signed-in user (vectors carry no owner).
+- `/api/ai-search` still queries one AI Search index shared by every signed-in user.
 - `/api/stats` is global.
 - Connector install records (`mcp_connections`) are stored per user, but nothing connects to them yet.
 - `browser_action` is unimplemented.
@@ -54,7 +56,7 @@ The connector address is `https://<your-worker-host>/mcp`, with no slash at the 
 2. Add two **secrets** to the Worker (`npx wrangler secret put NAME`, or Settings, Variables and Secrets in the dashboard). Use secrets and not plain variables, because a deploy removes plain variables set in the dashboard.
    - `MCP_ALLOWED_EMAILS`: your email, or several with commas. While it is unset, nobody can connect or use the chat app.
    - `MCP_SETUP_CODE`: a random code of 24 or more letters and digits, for example from `openssl rand -hex 24`.
-3. Open `https://<your-worker-host>/setup?code=<the code>` and choose a password. The link stops working for an email once it has an account, and `/api/auth/register` refuses allowed emails, so nobody else can claim yours. You can delete `MCP_SETUP_CODE` afterwards.
+3. Open `https://<your-worker-host>/setup?code=<the code>` and choose a password. The link stops working for an email once it has an account, and there is no other way to make one, so nobody else can claim yours. You can delete `MCP_SETUP_CODE` afterwards.
 
 Then add the address in each app and sign in with that account on the page Nexus opens:
 
