@@ -1,16 +1,15 @@
 import { AuthorizationError, CimdFetchError, OAuthAuthorizationServer, OAuthResourceServer, insufficientScope, type AuthRequest, type ConsentDescription } from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
-import { normalizeEmail, registerUser, verifyCredentials } from "./auth";
+import { allowedEmails, registerUser, verifyCredentials } from "./auth";
 import type { Env } from "./index";
 import { createNexusServer, type ConnectorUser } from "./mcp-server";
-import { checkRateLimit } from "./rate-limit";
+import { checkRateLimit, checkSignInLimit, clientKey, rememberSignIn } from "./rate-limit";
 import { timingSafeEqual } from "./security";
 
 /**
  * The /mcp connector and the OAuth 2.1 sign-in that Claude and ChatGPT require in front of it.
  *
- * Anyone can register a Nexus account, so an account alone is not enough: its email must also be listed in the
- * MCP_ALLOWED_EMAILS secret. The list is checked at sign-in and again on every call, and an unset list allows nobody.
+ * An account alone is not enough: its email must also be listed in the MCP_ALLOWED_EMAILS secret. The list is checked at sign-in and again on every call, and an unset list allows nobody.
  */
 const SCOPE = "mcp";
 const SCOPES = [SCOPE, "offline_access"];
@@ -18,18 +17,6 @@ const DAY = 24 * 60 * 60;
 
 export function isConnectorPath(path: string): boolean {
   return path === "/mcp" || path.startsWith("/mcp/") || path === "/authorize" || path === "/setup" || path.startsWith("/oauth/") || path.startsWith("/.well-known/oauth-");
-}
-
-function allowedEmails(env: Env): Set<string> {
-  return new Set((env.MCP_ALLOWED_EMAILS ?? "").split(",").map(normalizeEmail).filter(Boolean));
-}
-
-/**
- * Whether the owner lets this email use Nexus: the connector, and every app route that spends quota (index.ts).
- * Nexus does not verify emails, so an allowed address can only be registered with the setup code, not through the public route.
- */
-export function isAllowedEmail(env: Env, email: unknown): boolean {
-  return typeof email === "string" && allowedEmails(env).has(normalizeEmail(email));
 }
 
 function buildConnector(origin: string) {
@@ -89,10 +76,10 @@ export async function handleConnector(request: Request, env: Env, ctx: Execution
   return authServer.fetch(request, env, ctx);
 }
 
-/** The per-IP bucket /api/auth/login uses (10 per 15 minutes). Sign-in shares it with login, so guesses here count there too. */
+/** The per-network bucket /api/auth/login uses (10 per 15 minutes). Sign-in shares it with login, so guesses here count there too. */
 async function underAuthLimit(request: Request, env: Env, prefix = ""): Promise<boolean> {
-  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
-  return (await checkRateLimit(env, prefix ? `${prefix}:${ip}` : ip, "auth")).allowed;
+  const client = clientKey(request);
+  return (await checkRateLimit(env, prefix ? `${prefix}:${client}` : client, "auth")).allowed;
 }
 
 /** The sign-in and consent page: GET shows it, POST checks the Nexus account and hands the client its code. */
@@ -122,9 +109,11 @@ async function authorize(request: Request, env: Env, authServer: OAuthAuthorizat
     const email = field("email");
     const password = field("password");
     if (!(await underAuthLimit(request, env))) return await show(429, "Too many attempts. Wait 15 minutes and try again.", email);
+    if (email && email.length <= 254 && !(await checkSignInLimit(env, request, email)).allowed) return await show(429, "Too many attempts for this email. Wait an hour and try again.", email);
     const user = email && password && email.length <= 254 && password.length <= 200 ? await verifyCredentials(env, email, password) : null;
     // One message for a wrong password and for an account off the list, so the page does not confirm passwords to strangers.
     if (!user || !allowedEmails(env).has(user.email)) return await show(401, "That email and password can't open this connector.", email);
+    await rememberSignIn(env, request, user.email);
 
     const approved = await oauth.approveConsent(request, handle, { scope: SCOPES });
     const { redirectTo } = await oauth.completeAuthorization({
@@ -147,7 +136,7 @@ async function authorize(request: Request, env: Env, authServer: OAuthAuthorizat
 
 /**
  * One-time account setup: a link carrying the MCP_SETUP_CODE secret lets the owner pick a password for an allowed email.
- * It stops working for an email once that email has an account, and is off while either secret is unset.
+ * It is the only way to make an account: Nexus does not verify emails, so nobody else can claim an address. It stops working for an email once that email has an account, and is off while either secret is unset.
  */
 async function setup(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method !== "GET" && request.method !== "POST") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });

@@ -3,6 +3,7 @@ import { createWorkersAI } from "workers-ai-provider";
 import { getToolsForAgent } from "./tools";
 import { executeTool } from "./tool-executor";
 import { aiResponseText } from "./models";
+import { OUTSIDE_TEXT_RULE, TurnGuard, messageText } from "./tool-guard";
 
 /** Most model turns a single chat request may take while it calls tools. */
 export const MAX_TOOL_STEPS = 4;
@@ -29,12 +30,16 @@ export interface StreamConfig {
 export async function streamChat(config: StreamConfig): Promise<void> {
   const workersai = createWorkersAI({ binding: config.env.AI });
   const tools = config.tools || getToolsForAgent(config.agentType);
+  const system = `${config.systemPrompt}\n${OUTSIDE_TEXT_RULE}`;
+  const guard = new TurnGuard(config.messages.map(messageText));
+  /** What each tool returned, without the markers added for the model. */
+  const shown = new Map<string, string>();
   let completed = false;
   try {
     let streamError: unknown;
     const result = streamText({
       model: workersai(config.model),
-      system: config.systemPrompt,
+      system,
       messages: config.messages,
       // Tools carry execute() so the SDK feeds each result back to the model for the next step,
       // instead of the model never seeing what its tool call returned.
@@ -44,10 +49,14 @@ export async function streamChat(config: StreamConfig): Promise<void> {
           tool({
             description: t.description,
             inputSchema: jsonSchema(t.parameters),
-            execute: async (input: unknown) => {
+            execute: async (input: unknown, { toolCallId }) => {
+              const refused = guard.refusal(t.name, input);
+              if (refused) return refused;
               const tr = await executeTool(t.name, input ?? {}, config.env, { userId: config.userId, storage: config.storage });
               if (tr.artifact) config.onArtifact?.(tr.artifact);
-              return tr.result;
+              const text = String(tr.result ?? "");
+              shown.set(toolCallId, text);
+              return guard.record(t.name, input, text);
             },
           }),
         ]),
@@ -79,7 +88,7 @@ export async function streamChat(config: StreamConfig): Promise<void> {
         }
         case "tool-result": {
           const toolName = String((part as any).toolName || "");
-          const output = (part as any).output ?? (part as any).result ?? "";
+          const output = shown.get((part as any).toolCallId) ?? (part as any).output ?? (part as any).result ?? "";
           config.onToolResult?.(toolName, (typeof output === "string" ? output : JSON.stringify(output)).slice(0, 500));
           break;
         }
@@ -119,7 +128,7 @@ export async function streamChat(config: StreamConfig): Promise<void> {
     try {
       const result = await config.env.AI.run(config.model, {
         // No tools here: this single call can't run them, so a tool call would leave an empty reply.
-        messages: [{ role: "system", content: config.systemPrompt }, ...config.messages],
+        messages: [{ role: "system", content: system }, ...config.messages],
         max_tokens: 4096,
         temperature: 0.7,
       });

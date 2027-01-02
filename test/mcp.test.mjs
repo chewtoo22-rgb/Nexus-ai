@@ -20,8 +20,19 @@ const TOOLS = ["analyze_image", "browser_navigate", "create_artifact", "get_arti
 let base, dev, dir, ip = 0;
 
 const post = (path, body, headers = {}) => fetch(base + path, { method: "POST", headers: { "X-Test-IP": `203.0.113.${++ip}`, ...headers }, body, redirect: "manual" });
-const register = async (email) => { const r = await post("/api/auth/register", JSON.stringify({ email, password: PASSWORD })); assert.equal(r.status, 201); return r.json(); };
 const allow = (list) => post("/__test/allow", list);
+const SETUP_CODE = "fedcba9876543210fedcba9876543210";
+/** Makes an account with the setup link and signs in, then sets the allow list to `listAfter`. */
+const register = async (email, listAfter) => {
+  await allow(email);
+  await post("/__test/code", SETUP_CODE);
+  assert.equal((await post(`/setup?code=${SETUP_CODE}`, new URLSearchParams({ email, password: PASSWORD, repeat: PASSWORD }), { "Content-Type": "application/x-www-form-urlencoded" })).status, 201);
+  await post("/__test/code", "");
+  await allow(listAfter);
+  const r = await post("/api/auth/login", JSON.stringify({ email, password: PASSWORD }));
+  assert.equal(r.status, 200);
+  return r.json();
+};
 const sql = async (query, ...params) => (await post("/__test/sql", JSON.stringify({ sql: query, params }))).json();
 
 before(async () => {
@@ -33,7 +44,7 @@ before(async () => {
     name: "nexus-mcp-test", main: resolve("test/mcp-harness.ts"), compatibility_date: real.compatibility_date, compatibility_flags: real.compatibility_flags,
     assets: { ...real.assets, directory: resolve("public"), run_worker_first: [...real.assets.run_worker_first, "/__test/*"] },
     kv_namespaces: real.kv_namespaces, ratelimits: real.ratelimits, d1_databases: [{ ...real.d1_databases[0], migrations_dir: resolve("migrations") }],
-    durable_objects: { bindings: [{ name: "NEXUS_MCP", class_name: "NexusMCP" }] }, migrations: [{ tag: "v1", new_sqlite_classes: ["NexusMCP"] }],
+    durable_objects: { bindings: [{ name: "NEXUS_MCP", class_name: "NexusMCP" }, { name: "RATE_LIMITER", class_name: "RateLimiter" }] }, migrations: [{ tag: "v1", new_sqlite_classes: ["NexusMCP", "RateLimiter"] }],
   };
   const file = join(dir, "wrangler.json");
   writeFileSync(file, JSON.stringify(config));
@@ -86,7 +97,7 @@ async function connect(token) {
 const rpc = (token, method = "tools/list", headers = {}) => post("/mcp", JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: {} }), { "Content-Type": "application/json", Accept: "application/json, text/event-stream", ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers });
 
 test("with no allow list the connector is closed to everyone", async () => {
-  await register(OWNER);
+  await register(OWNER, "");
   const r = await fetch(authorizeUrl(CLAUDE, "x".repeat(43)));
   assert.equal(r.status, 503);
   assert.match(await r.text(), /switched off/);
@@ -112,7 +123,7 @@ test("discovery answers what Claude and ChatGPT look for", async () => {
 });
 
 test("strangers get nothing: app sessions, made-up tokens, other accounts and wrong passwords", async () => {
-  const stranger = await register("stranger@example.com");
+  const stranger = await register("stranger@example.com", OWNER);
   for (const token of [undefined, "nope", "a:b:c", stranger.token]) assert.equal((await rpc(token)).status, 401);
   const url = authorizeUrl(CLAUDE, "x".repeat(43));
   for (const fields of [{ email: "stranger@example.com", password: PASSWORD }, { email: OWNER, password: "wrong password!!" }, { email: "", password: "" }]) {

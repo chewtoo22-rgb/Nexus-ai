@@ -4,6 +4,9 @@ import { AGENT_MODELS, aiResponseText, aiToolCalls } from "./models";
 import { resolveChatModel } from "./model-router";
 import { executeTool } from "./tool-executor";
 import { streamChat } from "./streaming";
+import { bindSession, sessionStillValid } from "./auth";
+import { checkRateLimit } from "./rate-limit";
+import { OUTSIDE_TEXT_RULE, TurnGuard, messageText } from "./tool-guard";
 
 const CORE = `You are a frontier-grade AI agent. Optimize for correctness, useful action, and efficient reasoning. Classify the task internally before acting. Use tools when they materially improve accuracy or capability. Never invent facts, tool results, citations, files, or completed actions. For complex tasks, check constraints, alternatives, risks, and verification before answering. Keep private reasoning hidden; expose concise conclusions, evidence, assumptions, and actionable steps. Avoid filler and unnecessary questions. Preserve important context and verify changing facts when tools can resolve uncertainty.`;
 const NEXUS_PROMPT = `${CORE}\nYou are Nexus, the primary AI interface. Coordinate reasoning, tools, coding, browser/search, vision, artifacts, MCP, and specialist agents.`;
@@ -74,7 +77,7 @@ export class AnalystAgent extends Agent {
 }
 
 function connectAgent(agent: AgentLike, conn: any, context: ConnectionContext): void {
-  const userId = context.request.headers.get("X-Nexus-User-Id");
+  const userId = bindSession(conn, context.request);
   if (!userId) {
     conn.close(1008, "Authentication required");
     return;
@@ -114,7 +117,18 @@ async function persistTurn(
   await env.DB.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").bind(conversationId).run();
 }
 
+/** Same size limit as /api/chat. */
+const MAX_MESSAGE_CHARS = 8000;
+const MAX_IMAGES = 4;
+
+/** Closes every socket of this agent whose session has ended, idle ones included, since state updates go to all of them. */
+async function closeEndedSessions(agent: AgentLike): Promise<void> {
+  await Promise.all([...agent.getConnections()].map(async (c) => { if (!(await sessionStillValid(agent.env, c))) c.close(1008, "Signed out"); }));
+}
+
 async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessage) {
+  await closeEndedSessions(agent);
+  if (conn.readyState !== undefined && conn.readyState !== WebSocket.OPEN) return;
   let msg: any;
   try { msg = typeof message === "string" ? JSON.parse(message) : message; }
   catch { conn.send(JSON.stringify({ type: "error", error: "Invalid message" })); return; }
@@ -125,11 +139,14 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
 
   const { content, conversationId, images, model, stream } = msg;
   if (!content || typeof content !== "string") { conn.send(JSON.stringify({ type: "error", error: "content required" })); return; }
+  if (content.length > MAX_MESSAGE_CHARS) { conn.send(JSON.stringify({ type: "error", error: "message too long" })); return; }
+  if (images !== undefined && images !== null && (!Array.isArray(images) || images.length > MAX_IMAGES || images.some((u: unknown) => typeof u !== "string"))) { conn.send(JSON.stringify({ type: "error", error: `images must be a list of at most ${MAX_IMAGES}` })); return; }
+  if (!(await checkRateLimit(agent.env, `user:${agent.state?.userId}`, agent.agentType)).allowed) { conn.send(JSON.stringify({ type: "error", error: "Hourly message limit reached. Try again later." })); return; }
   const history = (agent.state?.history || []) as any[];
   const tools = getToolsForAgent(agent.agentType);
   const route = resolveChatModel({ agent: agent.agentType, requestedModel: model, hasImages: Array.isArray(images) && images.length > 0 });
   const selectedModel = route.model;
-  const messages: any[] = [{ role: "system", content: agent.systemPrompt }, ...history.slice(-24)];
+  const messages: any[] = [{ role: "system", content: `${agent.systemPrompt}\n${OUTSIDE_TEXT_RULE}` }, ...history.slice(-24)];
   messages.push(images?.length
     ? { role: "user", content: [{ type: "text", text: content }, ...images.map((u: string) => ({ type: "image_url", image_url: { url: u } }))] }
     : { role: "user", content });
@@ -160,6 +177,7 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
     return;
   }
 
+  const guard = new TurnGuard(messages.slice(1).map(messageText));
   let rounds = 5;
   let currentMessages = messages;
   const allArtifacts: any[] = [];
@@ -181,10 +199,11 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
         try { fnArgs = typeof tc.function?.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function?.arguments || tc.arguments || {}; }
         catch { conn.send(JSON.stringify({ type: "error", error: "Invalid tool arguments" })); return; }
         conn.send(JSON.stringify({ type: "tool_call", tool: fnName, args: fnArgs }));
-        const tr = await executeTool(fnName, fnArgs, agent.env, { storage: agentStorage(agent), userId: agent.state?.userId });
-        if (tr.artifact) { allArtifacts.push(tr.artifact); conn.send(JSON.stringify({ type: "artifact", artifact: tr.artifact })); }
+        const refused = guard.refusal(fnName, fnArgs);
+        const tr = refused ? { result: refused } : await executeTool(fnName, fnArgs, agent.env, { storage: agentStorage(agent), userId: agent.state?.userId });
+        if ("artifact" in tr && tr.artifact) { allArtifacts.push(tr.artifact); conn.send(JSON.stringify({ type: "artifact", artifact: tr.artifact })); }
         const text = String(tr.result ?? "");
-        toolResults.push({ role: "tool", name: fnName, content: text, tool_call_id: tc.id });
+        toolResults.push({ role: "tool", name: fnName, content: refused ? text : guard.record(fnName, fnArgs, text), tool_call_id: tc.id });
         conn.send(JSON.stringify({ type: "tool_result", tool: fnName, result: text.slice(0, 500) }));
       }
       currentMessages = [...currentMessages, { role: "assistant", content: aiResponseText(result), tool_calls: toolCalls }, ...toolResults];

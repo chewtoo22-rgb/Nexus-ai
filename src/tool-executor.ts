@@ -1,6 +1,7 @@
 import { MODELS, AGENT_MODELS, aiResponseText } from "./models";
 import * as parse5 from "parse5";
 import { assertPublicHttpUrl } from "./security";
+import { searchOwnDocuments } from "./knowledge";
 
 export interface ToolCallResult {
   result: string;
@@ -30,7 +31,7 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
     case "browser_navigate":
       return await browserFetchMarkdown(env, args.url);
     case "browser_screenshot":
-      return await browserScreenshot(env, args.url);
+      return await browserScreenshot(env, args.url, ctx?.userId);
     case "browser_extract":
       return await browserExtract(env, args.url, args.selector);
     case "browser_action":
@@ -60,25 +61,15 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
       const key = `images/${Date.now()}-${Math.random().toString(36).slice(2)}.png`;
       const img = (r as any).image || (r as any);
       if (img instanceof Uint8Array || img instanceof ArrayBuffer) {
-        await env.BUCKET.put(key, img);
+        await env.BUCKET.put(key, img, ownedBy(ctx?.userId, "image/png"));
         return { result: `Image saved: ${key}`, artifact: { type: "image", title: args.prompt, r2_key: key } };
       }
       return { result: "Image generated but could not be stored." };
     }
     case "search_knowledge": {
-      // Vectors carry no owner, so keep only matches from documents this user owns (D1 documents.user_id).
       if (!ctx?.userId) return { result: "Sign in to search your knowledge base." };
-      const emb = await env.AI.run(MODELS.embeddings.primary, { text: [String(args?.query || "")] });
-      const v = (emb as any).data?.[0] ?? [];
-      const r = await env.VECTORIZE.query(v, { topK: 20, returnMetadata: "all" });
-      const docIds = [...new Set((r.matches ?? []).map((m: any) => String(m.metadata?.documentId ?? "")).filter(Boolean))];
-      if (!docIds.length) return { result: "No relevant documents found." };
-      const owned = await env.DB.prepare(`SELECT id FROM documents WHERE user_id = ? AND id IN (${docIds.map(() => "?").join(", ")})`)
-        .bind(ctx.userId, ...docIds)
-        .all();
-      const ownedIds = new Set((owned.results ?? []).map((row: any) => String(row.id)));
-      const mine = (r.matches ?? []).filter((m: any) => m.score > 0.5 && ownedIds.has(String(m.metadata?.documentId ?? ""))).slice(0, 5);
-      return { result: mine.map((m: any, i: number) => `[${i + 1}] ${m.metadata?.text ?? ""}`).join("\n\n") || "No relevant documents found." };
+      const mine = (await searchOwnDocuments(env, ctx.userId, String(args?.query || ""))).filter((m) => m.score > 0.5).slice(0, 5);
+      return { result: mine.map((m, i) => `[${i + 1}] ${m.metadata?.text ?? ""}`).join("\n\n") || "No relevant documents found." };
     }
     case "ai_search": {
       // The AI Search index is shared, so it is only offered to signed-in users, as on /api/ai-search.
@@ -110,8 +101,8 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
       const m = args.lang === "es" ? MODELS.tts.es : args.lang === "multi" ? MODELS.tts.multi : MODELS.tts.en;
       const r = await env.AI.run(m, { text: args.text, prompt: "Speak naturally" });
       if ((r as any).audio) {
-        const k = `audio/tts/${Date.now()}.mp3`;
-        await env.BUCKET.put(k, (r as any).audio);
+        const k = `audio/tts/${Date.now()}-${crypto.randomUUID()}.mp3`;
+        await env.BUCKET.put(k, (r as any).audio, ownedBy(ctx?.userId, "audio/mpeg"));
         return { result: `Audio saved: ${k}` };
       }
       return { result: "TTS completed." };
@@ -187,6 +178,11 @@ async function webSearch(env: any, query: string): Promise<ToolCallResult> {
   const line = (value: unknown) => String(value ?? "").replace(/\s+/g, " ").trim();
   const results = body.results.filter((r: any) => /^https?:\/\//.test(r?.url)).map((r: any, n: number) => `${n + 1}. ${line(r.title).slice(0, 200) || r.url}\n${r.url}\n${line(r.content).slice(0, 700)}`);
   return { result: results.join("\n\n").slice(0, 8000) || "No results found." };
+}
+
+/** R2 options that record who a generated file belongs to. /api/images serves a file only to the user named here. */
+function ownedBy(userId: string | undefined, contentType: string) {
+  return { httpMetadata: { contentType }, customMetadata: userId ? { userId } : {} };
 }
 
 /** An error whose message is meant for the caller; `status` is what an HTTP route would answer. */
@@ -282,12 +278,12 @@ async function browserFetchMarkdown(env: any, url: string): Promise<ToolCallResu
   }
 }
 
-async function browserScreenshot(env: any, url: string): Promise<ToolCallResult> {
+async function browserScreenshot(env: any, url: string, userId?: string): Promise<ToolCallResult> {
   const safe = assertPublicHttpUrl(url);
   try {
     const r = await env.BROWSER.quickAction("screenshot", { url: safe.toString() });
     const k = `screenshots/${Date.now()}-${Math.random().toString(36).slice(2)}.png`;
-    await env.BUCKET.put(k, await r.arrayBuffer());
+    await env.BUCKET.put(k, await r.arrayBuffer(), ownedBy(userId, "image/png"));
     return { result: `Screenshot saved: ${k}`, artifact: { type: "image", title: `Screenshot of ${safe.toString()}`, r2_key: k } };
   } catch {
     return { result: "Failed to take screenshot." };

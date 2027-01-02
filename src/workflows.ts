@@ -7,6 +7,8 @@ interface RAGParams {
   source: string;
   sourceKey: string;
   title?: string;
+  /** Owner of the document; its vectors go into a namespace of that name. */
+  userId: string;
 }
 
 type WorkflowEventLike<T> = { payload: T };
@@ -16,7 +18,7 @@ type WorkflowStepLike = {
 
 export class RAGWorkflow extends WorkflowEntrypoint<Env, RAGParams> {
   async run(event: WorkflowEventLike<RAGParams>, step: WorkflowStepLike): Promise<void> {
-    const { documentId, source, sourceKey, title } = event.payload;
+    const { documentId, source, sourceKey, title, userId } = event.payload;
     const content = await step.do("fetch-document", async () => {
       if (source === "r2") {
         const obj = await this.env.BUCKET.get(sourceKey);
@@ -37,6 +39,7 @@ export class RAGWorkflow extends WorkflowEntrypoint<Env, RAGParams> {
       const vectors = embeddings.map((vec: number[], i: number) => ({
         id: `${documentId}-${i}`,
         values: vec,
+        namespace: userId,
         metadata: { documentId, title: title ?? "", chunkIndex: i, text: chunks[i] },
       }));
       for (let i = 0; i < vectors.length; i += 100) await this.env.VECTORIZE.insert(vectors.slice(i, i + 100));

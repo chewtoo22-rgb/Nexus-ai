@@ -1,7 +1,7 @@
 // Entry point for test/mcp.test.mjs only: the real Worker, with fakes for what Cloudflare cannot run locally
 // (Workers AI, Browser Run, Vectorize) and for the few outside addresses the connector fetches.
-import worker, { NexusMCP } from "../src/index";
-export { NexusMCP };
+import worker, { NexusMCP, RateLimiter } from "../src/index";
+export { NexusMCP, RateLimiter };
 
 const PNG = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
 // Client ID Metadata Documents: the one Claude serves (read Dec 30, 2026), and one that, like ChatGPT's, offers two auth methods.
