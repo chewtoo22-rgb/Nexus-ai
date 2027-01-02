@@ -20,7 +20,11 @@ This is a **worker + static UI**, not a complete “AI operating system.” Seve
 
 ## AI SDK
 
-The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `stopWhen: stepCountIs(4)`). Streaming chat runs up to four model steps, so a tool's result goes back to the model before it answers; the last step is offered no tools, so it always ends in a text answer.
+The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `stopWhen: stepCountIs(5)`). Chat and agent sockets run up to five model steps, so a tool's result goes back to the model before it answers; the last step is offered no tools, so it always ends in a text answer.
+
+Chat and agent sockets share one path (`src/streaming.ts`). If the first model fails, returns something unreadable or says nothing, the agent's fallback model is tried. A model that sends nothing for 45 seconds is given up on. An answer that was cut off or hit the length limit is still delivered, with `incomplete` set, and the page offers to continue it.
+
+A chat is remembered by its `sessionId` (8 to 64 letters, digits, `-` or `_`): each request gets the earlier answered turns from D1, and the page brings the conversation back after a reload. Agent sockets keep up to 48 messages in their Durable Object's own storage. If an answer can't be saved it is still delivered, with `saved: false`.
 
 ## Security notes
 
@@ -35,10 +39,10 @@ The worker uses the Vercel AI SDK v7 (`streamText` with `tool()` + `execute`, `s
 - `/api/auth/register` and `/api/auth/login` are the only public credential routes; they share a tighter bucket per network (10 requests / 15 min; one IPv4 address or one IPv6 /64) on top of the global API limit. Sign-ins are also limited to 30 an hour per email from networks that account has not signed in from before. The counts live in the `RateLimiter` Durable Object, so simultaneous requests are counted one by one. Every other `/api/auth/*`, `/api/connectors*`, `/api/plugins*`, `/api/sandbox/*`, `/api/code/run`, `/api/tools/execute` and `/api/browser/*` route needs a Bearer token.
 - Installed connectors (`mcp_connections`, migration `0005`) and installed plugins (`plugins`, migration `0006`) are read and changed only `WHERE user_id = ?`. Built-in plugins are read-only. Legacy rows with `NULL` `user_id` are no longer visible to anyone.
 - `/api/sandbox/read|write` paths are confined to `/workspace` (no `..`, NUL or backslashes); each user gets their own sandbox.
-- Text inputs are capped (titles/names 200, descriptions 2k, goals 2k, step tasks and system prompts 8k chars; at most 50 steps per mission; inline ingest 900 KB; tool args 100 KB; URLs 2048). Uploaded file names are reduced to one safe path segment.
+- Text inputs are capped (titles/names 200, descriptions 2k, goals 2k, step tasks and system prompts 8k chars; at most 50 steps per mission; inline ingest 900 KB; uploaded files 10 MB; tool args 100 KB; URLs 2048). Uploaded file names are reduced to one safe path segment.
 - Errors meant for the client keep their 4xx status and message; anything else (D1, sandbox, browser bindings) is logged and answered as a generic 500 `Internal error`.
 
-Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). `/api/search` and `search_knowledge` return only chunks from the caller's own documents, which are indexed in a Vectorize namespace per user (documents indexed before this have to be uploaded again), and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own voice Durable Object, and their own agent Durable Object per agent type and `?id=`, so voice conversations, agent history and memory are never shared between users.
+Missions are a list to plan and track work in: nothing in Nexus runs the steps, so a mission stays `queued` until a client changes its status. Missions and their steps are scoped to the authenticated `user_id` (migration `0005`). `/api/search` and `search_knowledge` return only chunks from the caller's own documents, which are indexed in a Vectorize namespace per user (documents indexed before this have to be uploaded again), and memory tools work only in agent (websocket) sessions. Each signed-in user gets their own voice Durable Object, and their own agent Durable Object per agent type and `?id=`, so voice conversations, agent history and memory are never shared between users.
 
 Known remaining gaps:
 - `/api/ai-search` still queries one AI Search index shared by every signed-in user.

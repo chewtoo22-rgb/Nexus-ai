@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 
-const STUBBED = /^(agents|agents\/.*|@cloudflare\/sandbox|@cloudflare\/voice|@cloudflare\/workers-oauth-provider|@modelcontextprotocol\/.*|workers-ai-provider|cloudflare:.*)$/;
+const STUBBED = /^(agents|agents\/.*|@cloudflare\/sandbox|@cloudflare\/voice|@cloudflare\/workers-oauth-provider|@modelcontextprotocol\/.*|cloudflare:.*)$/;
 // Names each stubbed package must export, read from the import statements in src/.
 function importedNames(pkg) {
   const names = new Set();
@@ -92,7 +92,11 @@ function makeD1() {
     all: async () => ({ results: db.prepare(sql).all(...params) }),
     run: async () => { const r = db.prepare(sql).run(...params); return { success: true, meta: { changes: Number(r.changes) } }; },
   });
-  return { prepare: (sql) => stmt(sql), raw: db };
+  const batch = async (statements) => {
+    db.exec("BEGIN");
+    try { const out = []; for (const s of statements) out.push(await s.run()); db.exec("COMMIT"); return out; } catch (e) { db.exec("ROLLBACK"); throw e; }
+  };
+  return { prepare: (sql) => stmt(sql), batch, raw: db };
 }
 
 function makeKV() {
@@ -256,7 +260,9 @@ test("an allowed account can chat until it signs out or comes off the list", asy
   assert.equal(streamed.status, 200);
   assert.match(streamed.headers.get("Content-Type"), /event-stream/);
   assert.match(streamed.data, /hello from the model/);
-  assert.equal((await chat(token, false)).data, "agent");
+  const whole = await chat(token, false);
+  assert.equal(whole.status, 200);
+  assert.equal(whole.data.content, "hello from the model");
   for (const path of ["/voice", "/api/agent/nexus"]) assert.equal((await upgrade(env, path, token)).status, 200, path);
 
   assert.equal((await call(env, "POST", "/api/auth/logout", { token })).status, 200);
@@ -612,7 +618,7 @@ test("voice and agent sockets go to objects named after the user, with the serve
 /** A real NexusAgent with the SDK's state, storage and connections replaced by plain objects. */
 function makeAgent(env, user) {
   const memory = new Map();
-  const agent = new mod.NexusAgent({ storage: { put: async (k, v) => { memory.set(k, v); }, get: async (k) => memory.get(k) } }, env);
+  const agent = new mod.NexusAgent({ storage: { put: async (k, v) => { memory.set(k, v); }, get: async (k) => memory.get(k), kv: { get: (k) => structuredClone(memory.get(k)), put: (k, v) => { memory.set(k, v); } } } }, env);
   const conns = [];
   Object.assign(agent, { state: {}, setState(s) { this.state = s; }, getConnections: () => conns });
   const connect = async (session = user) => {
@@ -743,4 +749,204 @@ test("document search stays inside the user's own documents, however many others
   env.DB.raw.prepare("DELETE FROM documents WHERE id = 'a'").run();
   assert.deepEqual((await call(env, "POST", "/api/search", { token: a.token, body: { query: "x" } })).data.results, []);
   assert.equal((await call(env, "POST", "/api/search", { token: a.token, body: {} })).status, 400);
+});
+
+const sse = (...events) => new Response(events.map((e) => `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("")).body;
+const delta = (content, finish_reason = null) => ({ choices: [{ index: 0, delta: { content }, finish_reason }] });
+const PRIMARY = "@cf/zai-org/glm-5.3", FALLBACK = "@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+/** Sends one streamed chat message and returns the events. */
+async function chatEvents(env, token, body) {
+  const r = await call(env, "POST", "/api/chat", { token, body: { stream: true, ...body } });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  return r.data.split("\n\n").filter(Boolean).map((e) => JSON.parse(e.split("\ndata: ")[1]));
+}
+const quietly = async (run) => { const { error, warn } = console; console.error = console.warn = () => {}; try { return await run(); } finally { console.error = error; console.warn = warn; } };
+
+test("chat remembers the conversation it is told to continue, and nobody else's", async () => {
+  const env = makeEnv();
+  const seen = [];
+  env.AI = { run: async (_model, { messages }) => { seen.push(messages.filter((m) => m.role !== "system").map((m) => m.content)); return answer(`answer ${seen.length}`); } };
+  const a = await register(env, "mem-a@example.com"), b = await register(env, "mem-b@example.com");
+  const sessionId = crypto.randomUUID();
+  await chatEvents(env, a.token, { message: "my name is Zed", sessionId });
+  await chatEvents(env, a.token, { message: "what is my name", sessionId });
+  assert.deepEqual(seen[1], ["my name is Zed", "answer 1", "what is my name"]);
+  await chatEvents(env, a.token, { message: "new chat", sessionId: crypto.randomUUID() });
+  assert.deepEqual(seen[2], ["new chat"]);
+  const kept = (await call(env, "GET", `/api/conversations/${sessionId}`, { token: a.token })).data;
+  assert.equal(kept.conversation.title, "my name is Zed");
+  assert.deepEqual(kept.messages.map((m) => m.content), ["my name is Zed", "answer 1", "what is my name", "answer 2"]);
+  assert.equal((await call(env, "POST", "/api/chat", { token: b.token, body: { message: "hi", sessionId, stream: true } })).status, 404);
+  assert.equal(seen.length, 3);
+  for (const bad of ["x", "a b c d e f g", 7, "x".repeat(65)]) assert.equal((await call(env, "POST", "/api/chat", { token: a.token, body: { message: "hi", sessionId: bad } })).status, 400, String(bad));
+});
+
+test("the fallback model answers when the first one fails or says nothing", async () => {
+  const env = makeEnv();
+  const user = await register(env, "fb@example.com");
+  for (const broken of [() => { throw new Error("410 retired"); }, () => answer(""), () => sse("{\"choices\":[{\"mess")]) {
+    const tried = [];
+    env.AI = { run: async (model) => { tried.push(model); return model === PRIMARY ? broken() : answer("from the fallback"); } };
+    const last = (await quietly(() => chatEvents(env, user.token, { message: "hi" }))).at(-1);
+    assert.deepEqual([last.type, last.content, last.model], ["done", "from the fallback", FALLBACK]);
+    assert.deepEqual(tried, [PRIMARY, FALLBACK]);
+  }
+  env.AI = { run: async () => { throw new Error("secret provider detail"); } };
+  const sessionId = crypto.randomUUID();
+  const failed = (await quietly(() => chatEvents(env, user.token, { message: "hi", sessionId }))).at(-1);
+  assert.equal(failed.type, "error");
+  assert.doesNotMatch(failed.error, /secret/);
+  assert.equal((await quietly(() => call(env, "POST", "/api/chat", { token: user.token, body: { message: "hi" } }))).status, 502);
+  // The question is kept, and is not put to the model again as if it had been answered.
+  const seen = [];
+  env.AI = { run: async (_m, { messages }) => { seen.push(messages.length); return answer("ok"); } };
+  await chatEvents(env, user.token, { message: "again", sessionId });
+  assert.deepEqual(seen, [2]);
+  assert.deepEqual((await call(env, "GET", `/api/conversations/${sessionId}`, { token: user.token })).data.messages.map((m) => m.content), ["hi", "again", "ok"]);
+});
+
+test("an answer that is not whole says so", async () => {
+  const env = makeEnv();
+  const user = await register(env, "cut@example.com");
+  const ask = async (...events) => { env.AI = { run: async () => sse(...events) }; return (await quietly(() => chatEvents(env, user.token, { message: "hi" }))).at(-1); };
+  assert.equal((await ask(delta("whole", "stop"), "[DONE]")).incomplete, undefined);
+  const long = await ask(delta("half a "), delta("", "length"), "[DONE]");
+  assert.deepEqual([long.type, long.content, long.incomplete], ["done", "half a ", "length"]);
+  const lost = await ask(delta("half a "));
+  assert.deepEqual([lost.type, lost.content, lost.incomplete], ["done", "half a ", "interrupted"]);
+});
+
+test("a full database costs the memory of a chat, not its answer", async () => {
+  const env = makeEnv();
+  env.AI = { run: async () => answer("THE ANSWER") };
+  const user = await register(env, "full@example.com");
+  const { connect, say } = makeAgent(env, user);
+  const conversationId = (await call(env, "POST", "/api/conversations", { token: user.token, body: {} })).data.id;
+  const prepare = env.DB.prepare;
+  env.DB.prepare = (sql) => { if (/INTO messages/.test(sql)) throw new Error("SQLITE_FULL"); return prepare(sql); };
+  await quietly(async () => {
+    const last = (await chatEvents(env, user.token, { message: "hi" })).at(-1);
+    assert.deepEqual([last.type, last.content, last.saved], ["done", "THE ANSWER", false]);
+    const heard = await say(await connect(), "hi", { conversationId });
+    assert.deepEqual([heard.type, heard.content, heard.saved], ["response", "THE ANSWER", false]);
+  });
+});
+
+test("agent sockets report failures, keep both tabs' turns, and forget a cleared chat", async () => {
+  const env = makeEnv();
+  const user = await register(env, "tabs@example.com");
+  const { connect, say, agent } = makeAgent(env, user);
+  const conn = await connect();
+  const history = async () => { conn.sent.length = 0; await agent.onMessage(conn, JSON.stringify({ type: "history" })); return conn.sent.at(-1).messages.map((m) => m.content); };
+  env.AI = { run: async () => { throw new Error("down"); } };
+  assert.equal((await quietly(() => say(conn, "lost question"))).type, "error");
+  assert.deepEqual(await history(), ["lost question"]);
+
+  const release = {};
+  env.AI = { run: async (_m, { messages }) => { const q = messages.at(-1).content; await new Promise((ok) => { release[q] = ok; }); return answer(`re: ${q}`); } };
+  const until = async (ok) => { for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5)); assert.ok(ok()); };
+  const second = await connect();
+  const one = say(conn, "one"), two = say(second, "two");
+  await until(() => release.one && release.two);
+  release.two(); await two; release.one(); await one;
+  assert.deepEqual(await history(), ["lost question", "one", "re: one", "two", "re: two"]);
+  const late = say(conn, "late");
+  await until(() => release.late);
+  await agent.onMessage(second, JSON.stringify({ type: "clear" }));
+  release.late(); await late;
+  assert.deepEqual(await history(), []);
+  assert.deepEqual(agent.state, { userId: user.userId }, "the conversation is not in the state that goes to every tab");
+});
+
+test("history from before it moved out of agent state is carried over once", async () => {
+  const env = makeEnv();
+  const user = await register(env, "old@example.com");
+  const { connect, agent } = makeAgent(env, user);
+  agent.state = { userId: user.userId, history: [{ role: "user", content: "q" }, { role: "assistant", content: "a" }] };
+  const conn = await connect();
+  await agent.onMessage(conn, JSON.stringify({ type: "history" }));
+  assert.deepEqual(conn.sent.at(-1).messages, [{ role: "user", content: "q" }, { role: "assistant", content: "a" }]);
+  assert.deepEqual(agent.state, { userId: user.userId });
+});
+
+test("pictures, sound and code an agent makes are stored and listed", async () => {
+  const env = makeEnv();
+  const files = new Map();
+  env.BUCKET = { put: async (key, body, options) => { files.set(key, { body, ...options }); }, get: async (key) => files.get(key) ?? null };
+  const user = await register(env, "made@example.com");
+  const use = (tool, args) => call(env, "POST", "/api/tools/execute", { token: user.token, body: { tool, args } });
+  const inputs = [];
+  env.AI = { run: async (model, input) => { inputs.push(input); return model.includes("aura") ? new Response("mp3 bytes").body : model.includes("phoenix") ? new Response(Uint8Array.from([0xff, 0xd8, 1])).body : { image: btoa("png bytes") }; } };
+  for (const model of ["flux-2-dev", "flux-1-schnell", "phoenix"]) assert.match((await use("generate_image", { prompt: "a cat", model })).data.result, /^Image saved/);
+  assert.match(inputs[0].multipart.contentType, /^multipart\/form-data/);
+  assert.match(await new Response(inputs[0].multipart.body).text(), /a cat/);
+  assert.deepEqual(inputs[1], { prompt: "a cat" });
+  const stored = [...files.entries()];
+  assert.equal(Buffer.from(stored[0][1].body).toString(), "png bytes");
+  assert.match(stored[2][0], /\.jpg$/);
+  assert.equal(stored[2][1].httpMetadata.contentType, "image/jpeg");
+  assert.match((await use("text_to_speech", { text: "hello" })).data.result, /^Audio saved/);
+  assert.equal(Buffer.from([...files.values()].at(-1).body).toString(), "mp3 bytes");
+  env.AI = { run: async () => ({}) };
+  for (const [tool, args] of [["generate_image", { prompt: "x" }], ["text_to_speech", { text: "x" }]]) assert.equal((await quietly(() => use(tool, args))).status, 500, `${tool} without a file is not a success`);
+
+  const script = [toolCall("create_artifact", { type: "code", title: "My script", content: "print(4242)" }), answer("made it")];
+  env.AI = { run: async () => script.shift() };
+  const events = await chatEvents(env, user.token, { message: "write a script" });
+  assert.equal(events.find((e) => e.type === "artifact").artifact.content, "print(4242)");
+  assert.deepEqual((await call(env, "GET", "/api/artifacts", { token: user.token })).data.map((x) => x.content), ["print(4242)"]);
+});
+
+test("missions are written whole, stay queued, and keep results that were not resent", async () => {
+  const env = makeEnv();
+  const user = await register(env, "mission@example.com");
+  const req = (method, path, body) => call(env, method, `/api/missions${path}`, { token: user.token, body });
+  const made = (await req("POST", "", { goal: "g", steps: [{ task: "one" }, { task: "two" }] })).data;
+  assert.equal(made.status, "queued");
+  const get = async () => (await req("GET", `/${made.id}`)).data;
+  await req("PATCH", `/${made.id}/status`, { status: "completed", result: "THE REPORT" });
+  await req("PATCH", `/${made.id}/status`, { status: "completed" });
+  await req("PATCH", `/${made.id}/steps/${made.steps[0].id}/status`, { status: "completed", result: "STEP" });
+  await req("PATCH", `/${made.id}/steps/${made.steps[0].id}/status`, { status: "completed" });
+  assert.equal((await req("POST", `/${made.id}/steps`, { task: "three" })).status, 201);
+  let now = await get();
+  assert.deepEqual([now.mission.status, now.mission.result, now.steps[0].result, now.steps.length], ["queued", "THE REPORT", "STEP", 3]);
+  await req("PATCH", `/${made.id}/status`, { status: "queued", result: null });
+  assert.equal((await get()).mission.result, null);
+  assert.equal((await req("PATCH", `/${made.id}/status`, { status: "queued", result: { a: 1 } })).status, 400);
+
+  const prepare = env.DB.prepare;
+  let inserts = 0;
+  env.DB.prepare = (sql) => (/INTO mission_steps/.test(sql) && ++inserts === 2 ? { bind: () => ({ run: async () => { throw new Error("SQLITE_FULL"); } }) } : prepare(sql));
+  assert.equal((await quietly(() => req("POST", "", { goal: "half", steps: [{ task: "1" }, { task: "2" }] }))).status, 500);
+  env.DB.prepare = prepare;
+  assert.equal((await req("GET", "")).data.length, 1);
+});
+
+test("documents: large ones are indexed in parts, and failures do not stay pending", async () => {
+  const env = makeEnv();
+  const user = await register(env, "docs@example.com");
+  const files = new Map(), queue = [], vectors = [], outputs = [];
+  env.BUCKET = { put: async (k, v) => { files.set(k, v); }, get: async (k) => (files.has(k) ? { text: async () => files.get(k) } : null), delete: async (k) => { files.delete(k); } };
+  env.DOC_QUEUE = { send: async (m) => { queue.push(m); } };
+  env.VECTORIZE = { insert: async (v) => { vectors.push(...v); } };
+  env.AI = { run: async (_m, { text }) => { assert.ok(text.length <= 100); return { data: text.map(() => [1]) }; } };
+  const ingest = (text) => call(env, "POST", "/api/ingest", { token: user.token, body: { text } });
+  const index = () => new mod.RAGWorkflow({}, env).run({ payload: queue.at(-1) }, { do: async (_name, run) => { const out = await run(); outputs.push(JSON.stringify(out ?? null).length); return out; } });
+  const statuses = async () => (await call(env, "GET", "/api/documents", { token: user.token })).data.map((d) => d.status);
+
+  assert.equal((await ingest("lorem ipsum ".repeat(73_000))).status, 200);
+  await index();
+  assert.deepEqual(await statuses(), ["indexed"]);
+  assert.equal(vectors.length, new Set(vectors.map((v) => v.id)).size);
+  assert.ok(vectors.length > 1000 && Math.max(...outputs) < 1000);
+  env.AI = { run: async () => { throw new Error("no model"); } };
+  await ingest("second");
+  await quietly(index);
+  assert.deepEqual((await statuses()).sort(), ["failed", "indexed"]);
+  env.DOC_QUEUE = { send: async () => { throw new Error("Queue send failed"); } };
+  const before = files.size;
+  assert.equal((await quietly(() => ingest("third"))).status, 500);
+  assert.equal(files.size, before);
+  assert.equal((await statuses()).length, 2);
 });

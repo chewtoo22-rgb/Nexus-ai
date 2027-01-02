@@ -14,3 +14,21 @@ export async function searchOwnDocuments(env: any, userId: string, query: string
   const ownedIds = new Set((owned.results ?? []).map((row: any) => String(row.id)));
   return matches.filter((m) => ownedIds.has(docId(m)));
 }
+
+/**
+ * Stores a document and queues it for indexing. When a step fails nothing is left behind, so the list never shows
+ * a document as pending that nobody is going to process.
+ */
+export async function storeDocument(env: any, userId: string, doc: { title: string; fileName: string; source: "r2" | "upload"; body: string | ReadableStream }): Promise<string> {
+  const id = crypto.randomUUID();
+  const key = `documents/${id}/${doc.fileName}`;
+  try {
+    await env.BUCKET.put(key, doc.body);
+    await env.DB.prepare("INSERT INTO documents (id, source, source_key, title, status, user_id) VALUES (?, ?, ?, ?, 'pending', ?)").bind(id, doc.source, key, doc.title, userId).run();
+    await env.DOC_QUEUE.send({ documentId: id, source: "r2", sourceKey: key, title: doc.title, userId });
+  } catch (error) {
+    await Promise.allSettled([env.DB.prepare("DELETE FROM documents WHERE id = ?").bind(id).run(), env.BUCKET.delete(key)]);
+    throw error;
+  }
+  return id;
+}

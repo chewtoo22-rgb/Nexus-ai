@@ -1,12 +1,14 @@
 import { MODELS, AGENT_MODELS, aiResponseText } from "./models";
 import * as parse5 from "parse5";
 import { assertPublicHttpUrl } from "./security";
-import { searchOwnDocuments } from "./knowledge";
+import { searchOwnDocuments, storeDocument } from "./knowledge";
+import type { Artifact } from "./conversations";
+import { within } from "./within";
 
 export interface ToolCallResult {
   result: string;
   data?: any;
-  artifact?: { type: string; title: string; content?: string; r2_key?: string; language?: string };
+  artifact?: Artifact;
 }
 
 const DELEGATE_PROMPTS: Record<string, string> = {
@@ -57,14 +59,14 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
         phoenix: MODELS.imageGen.phoenix,
       };
       const model = mm[args.model] || MODELS.imageGen.balanced;
-      const r = await env.AI.run(model, { prompt: args.prompt });
-      const key = `images/${Date.now()}-${Math.random().toString(36).slice(2)}.png`;
-      const img = (r as any).image || (r as any);
-      if (img instanceof Uint8Array || img instanceof ArrayBuffer) {
-        await env.BUCKET.put(key, img, ownedBy(ctx?.userId, "image/png"));
-        return { result: `Image saved: ${key}`, artifact: { type: "image", title: args.prompt, r2_key: key } };
-      }
-      return { result: "Image generated but could not be stored." };
+      const prompt = String(args?.prompt || "").trim();
+      if (!prompt) throw toolError("prompt required");
+      const image = await mediaBytes(await env.AI.run(model, model.includes("/flux-2-") ? multipart({ prompt }) : { prompt }), "image");
+      if (!image) throw toolError("The image model returned no picture. Try again or choose another model.", 502);
+      const jpeg = image[0] === 0xff && image[1] === 0xd8;
+      const key = `images/${Date.now()}-${crypto.randomUUID()}.${jpeg ? "jpg" : "png"}`;
+      await env.BUCKET.put(key, image, ownedBy(ctx?.userId, jpeg ? "image/jpeg" : "image/png"));
+      return { result: `Image saved: ${key}`, artifact: { type: "image", title: prompt, r2_key: key } };
     }
     case "search_knowledge": {
       if (!ctx?.userId) return { result: "Sign in to search your knowledge base." };
@@ -82,13 +84,8 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
     }
     case "ingest_document": {
       if (!ctx?.userId) return { result: "Sign in to add documents to your knowledge base." };
-      const id = crypto.randomUUID();
-      const key = `documents/${id}/inline.txt`;
-      await env.BUCKET.put(key, args.text);
-      await env.DB.prepare("INSERT INTO documents (id, source, source_key, title, status, user_id) VALUES (?, 'upload', ?, ?, 'pending', ?)")
-        .bind(id, key, args.title || "Inline text", ctx.userId)
-        .run();
-      await env.DOC_QUEUE.send({ documentId: id, source: "r2", sourceKey: key, title: args.title || "Inline text", userId: ctx.userId });
+      if (typeof args?.text !== "string" || !args.text.trim()) throw toolError("text required");
+      const id = await storeDocument(env, ctx.userId, { title: String(args.title || "Inline text").slice(0, 200), fileName: "inline.txt", source: "upload", body: args.text });
       return { result: `Document queued. ID: ${id}` };
     }
     case "create_artifact":
@@ -99,19 +96,21 @@ export async function executeTool(toolName: string, args: any, env: any, ctx?: a
     }
     case "text_to_speech": {
       const m = args.lang === "es" ? MODELS.tts.es : args.lang === "multi" ? MODELS.tts.multi : MODELS.tts.en;
-      const r = await env.AI.run(m, { text: args.text, prompt: "Speak naturally" });
-      if ((r as any).audio) {
-        const k = `audio/tts/${Date.now()}-${crypto.randomUUID()}.mp3`;
-        await env.BUCKET.put(k, (r as any).audio, ownedBy(ctx?.userId, "audio/mpeg"));
-        return { result: `Audio saved: ${k}` };
-      }
-      return { result: "TTS completed." };
+      const text = String(args?.text || "").trim();
+      if (!text) throw toolError("text required");
+      const audio = await mediaBytes(await env.AI.run(m, { text }), "audio");
+      if (!audio) throw toolError("The speech model returned no audio. Try again.", 502);
+      const k = `audio/tts/${Date.now()}-${crypto.randomUUID()}.mp3`;
+      await env.BUCKET.put(k, audio, ownedBy(ctx?.userId, "audio/mpeg"));
+      return { result: `Audio saved: ${k}`, artifact: { type: "audio", title: text.slice(0, 80), r2_key: k } };
     }
     case "speech_to_text": {
       const safe = assertPublicHttpUrl(args.audio_url);
-      const ar = await fetch(safe.toString(), { redirect: "manual" });
-      const ab = await ar.blob();
-      const r = await env.AI.run(MODELS.stt.batch, { audio: [...new Uint8Array(await ab.arrayBuffer())] });
+      const ar = await fetch(safe.toString(), { redirect: "manual", signal: AbortSignal.timeout(PAGE_TIMEOUT_MS) }).catch(() => null);
+      if (!ar?.ok) throw toolError("The audio could not be downloaded.", 502);
+      const audio = await readUpTo(ar, MAX_AUDIO_BYTES);
+      if (audio.cut) throw toolError("The audio is larger than 10 MB or stopped loading.");
+      const r = await env.AI.run(MODELS.stt.batch, { audio: [...audio.bytes] });
       return { result: (r as any).text || JSON.stringify(r) };
     }
     case "save_memory": {
@@ -180,6 +179,55 @@ async function webSearch(env: any, query: string): Promise<ToolCallResult> {
   return { result: results.join("\n\n").slice(0, 8000) || "No results found." };
 }
 
+/** Most seconds to wait for a web page, in the browser or as a plain download. */
+const PAGE_TIMEOUT_MS = 20_000;
+const MAX_PAGE_BYTES = 2_000_000;
+const MAX_AUDIO_BYTES = 10_000_000;
+
+/** A Browser Run quick action that gives up on a page that never finishes loading. */
+export async function quickAction(env: any, kind: string, options: Record<string, unknown>): Promise<Response> {
+  return within(PAGE_TIMEOUT_MS, env.BROWSER.quickAction(kind, options), () => toolError("The page took too long to load.", 504));
+}
+
+/** Reads a body up to a size. `cut` says that it was longer, or that it stopped arriving. */
+async function readUpTo(response: Response, max: number): Promise<{ bytes: Uint8Array; cut: boolean }> {
+  const chunks: Uint8Array[] = [];
+  let size = 0, cut = false;
+  const reader = response.body?.getReader();
+  try {
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value.subarray(0, max - size));
+      size += value.byteLength;
+      if (size > max) { cut = true; await reader.cancel(); break; }
+    }
+  } catch {
+    cut = true;
+  }
+  return { bytes: new Uint8Array(await new Blob(chunks).arrayBuffer()), cut };
+}
+
+/** Picture or sound from a Workers AI answer, whose shape differs per model: { image } or { audio } in Base64, or the bytes themselves. */
+async function mediaBytes(answer: any, field: "image" | "audio"): Promise<Uint8Array | null> {
+  const media = answer?.[field] ?? answer;
+  let bytes: Uint8Array | null = null;
+  if (typeof media === "string") {
+    try { bytes = Uint8Array.from(atob(media.replace(/^data:[^,]*,/, "")), (c) => c.charCodeAt(0)); } catch { return null; }
+  } else if (media instanceof Uint8Array) bytes = media;
+  else if (media instanceof ArrayBuffer) bytes = new Uint8Array(media);
+  else if (media instanceof Response || media instanceof ReadableStream) bytes = new Uint8Array(await (media instanceof Response ? media : new Response(media)).arrayBuffer());
+  return bytes?.length ? bytes : null;
+}
+
+/** The Flux 2 models take a form instead of a JSON object. */
+function multipart(fields: Record<string, string>) {
+  const form = new FormData();
+  for (const [name, value] of Object.entries(fields)) form.append(name, value);
+  const body = new Response(form);
+  return { multipart: { body: body.body, contentType: body.headers.get("Content-Type") } };
+}
+
 /** R2 options that record who a generated file belongs to. /api/images serves a file only to the user named here. */
 function ownedBy(userId: string | undefined, contentType: string) {
   return { httpMetadata: { contentType }, customMetadata: userId ? { userId } : {} };
@@ -210,7 +258,7 @@ const MAX_IMAGE_BYTES = 5_000_000;
 const MAX_IMAGE_REDIRECTS = 3;
 
 /** Downloads a public image and returns it as a data URI. Every redirect hop is checked like the first URL. */
-async function fetchImageDataUri(raw: unknown): Promise<string> {
+export async function fetchImageDataUri(raw: unknown): Promise<string> {
   let url = assertPublicHttpUrl(raw);
   for (let hop = 0; ; hop++) {
     let r: Response;
@@ -263,25 +311,27 @@ async function browserFetchMarkdown(env: any, url: string): Promise<ToolCallResu
   const safe = assertPublicHttpUrl(url);
   let markdown: string | null = null;
   try {
-    const r = await env.BROWSER.quickAction("markdown", { url: safe.toString() });
+    const r = await quickAction(env, "markdown", { url: safe.toString() });
     if (r.ok) markdown = markdownFromQuickAction(await r.text());
   } catch {
     // Fall through to a plain fetch below.
   }
   if (markdown !== null) return { result: markdown.slice(0, 8000) };
   {
-    const r = await fetch(safe.toString(), { headers: { "User-Agent": "NexusAI/3.0" }, redirect: "manual" });
+    const r = await fetch(safe.toString(), { headers: { "User-Agent": "NexusAI/3.0" }, redirect: "manual", signal: AbortSignal.timeout(PAGE_TIMEOUT_MS) }).catch(() => null);
+    if (!r) return { result: "The page did not load." };
     if (r.status >= 300 && r.status < 400) return { result: "Redirects are not followed." };
-    const h = await r.text();
-    const sanitized = stripDangerousBlocks(h);
-    return { result: sanitized.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 8000) };
+    const { bytes, cut } = await readUpTo(r, MAX_PAGE_BYTES);
+    const sanitized = stripDangerousBlocks(new TextDecoder().decode(bytes));
+    return { result: sanitized.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 8000) + (cut ? "\n(The page did not finish loading.)" : "") };
   }
 }
 
 async function browserScreenshot(env: any, url: string, userId?: string): Promise<ToolCallResult> {
   const safe = assertPublicHttpUrl(url);
   try {
-    const r = await env.BROWSER.quickAction("screenshot", { url: safe.toString() });
+    const r = await quickAction(env, "screenshot", { url: safe.toString() });
+    if (!r.ok) return { result: "Failed to take screenshot." };
     const k = `screenshots/${Date.now()}-${Math.random().toString(36).slice(2)}.png`;
     await env.BUCKET.put(k, await r.arrayBuffer(), ownedBy(userId, "image/png"));
     return { result: `Screenshot saved: ${k}`, artifact: { type: "image", title: `Screenshot of ${safe.toString()}`, r2_key: k } };
@@ -293,7 +343,7 @@ async function browserScreenshot(env: any, url: string, userId?: string): Promis
 async function browserExtract(env: any, url: string, selector: string): Promise<ToolCallResult> {
   const safe = assertPublicHttpUrl(url);
   try {
-    const r = await env.BROWSER.quickAction("json", { url: safe.toString(), selector });
+    const r = await quickAction(env, "json", { url: safe.toString(), selector });
     return { result: (await r.text()).slice(0, 8000) };
   } catch {
     return { result: "Failed to extract." };

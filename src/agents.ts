@@ -1,12 +1,10 @@
 import { Agent, type ConnectionContext, type WSMessage } from "agents";
-import { getToolsForAgent } from "./tools";
-import { AGENT_MODELS, aiResponseText, aiToolCalls } from "./models";
+import { AGENT_MODELS } from "./models";
 import { resolveChatModel } from "./model-router";
-import { executeTool } from "./tool-executor";
-import { streamChat } from "./streaming";
+import { ChatError, imagesError, streamChat } from "./streaming";
 import { bindSession, sessionStillValid } from "./auth";
 import { checkRateLimit } from "./rate-limit";
-import { OUTSIDE_TEXT_RULE, TurnGuard, messageText } from "./tool-guard";
+import { answeredTurns, ownsConversation, saveAnswer, saveQuestion, trySave, type Turn } from "./conversations";
 
 const CORE = `You are a frontier-grade AI agent. Optimize for correctness, useful action, and efficient reasoning. Classify the task internally before acting. Use tools when they materially improve accuracy or capability. Never invent facts, tool results, citations, files, or completed actions. For complex tasks, check constraints, alternatives, risks, and verification before answering. Keep private reasoning hidden; expose concise conclusions, evidence, assumptions, and actionable steps. Avoid filler and unnecessary questions. Preserve important context and verify changing facts when tools can resolve uncertainty.`;
 const NEXUS_PROMPT = `${CORE}\nYou are Nexus, the primary AI interface. Coordinate reasoning, tools, coding, browser/search, vision, artifacts, MCP, and specialist agents.`;
@@ -16,11 +14,6 @@ const CREATIVE_PROMPT = `${CORE}\nYou are the Creative Agent. Turn rough ideas i
 const ANALYST_PROMPT = `${CORE}\nYou are Sirius, Mission Control and the primary orchestrator. Turn goals into executable missions, decompose work into verifiable steps, coordinate Ana and Nova in parallel when useful, track state, recover from failures, and never claim completion without verification.`;
 
 type AgentLike = Agent & { systemPrompt: string; agentType: string; models: any; state: any; env: any };
-
-/** Agent.state is a getter only (assigning it throws in strict mode); setState persists and syncs it. */
-function saveState(agent: AgentLike, patch: Record<string, unknown>): void {
-  agent.setState({ ...(agent.state || {}), ...patch });
-}
 
 /** DO storage for save_memory/get_memory. Agent extends DurableObject, so it lives on ctx, not on the agent. */
 function agentStorage(agent: AgentLike): any {
@@ -82,44 +75,37 @@ function connectAgent(agent: AgentLike, conn: any, context: ConnectionContext): 
     conn.close(1008, "Authentication required");
     return;
   }
-  saveState(agent, { userId, history: agent.state?.history || [] });
+  // Conversations from before history moved out of agent state.
+  const old = agent.state?.history;
+  if (old?.length && !readHistory(agent).length) writeHistory(agent, old.map((m: Turn) => ({ id: crypto.randomUUID(), role: m.role, content: m.content })));
+  if (old || agent.state?.userId !== userId) agent.setState({ userId });
   conn.send(JSON.stringify({ type: "agent_connected", agent: agent.agentType, model: agent.models.primary }));
 }
 
-async function persistTurn(
-  env: any,
-  userId: string | undefined,
-  conversationId: string | undefined,
-  userContent: string,
-  assistant: string,
-  model: string,
-  agentType: string,
-  usage: { input_tokens?: number; output_tokens?: number },
-  latency: number,
-  artifacts: any[],
-) {
-  if (!conversationId || !userId || !env?.DB) return;
-  // conversationId comes from the client: only write into a conversation this user owns.
-  const owned = await env.DB.prepare("SELECT id FROM conversations WHERE id = ? AND user_id = ?").bind(conversationId, userId).first();
-  if (!owned) return;
-  const artifactJson = artifacts.length ? JSON.stringify(artifacts) : null;
-  await env.DB.prepare(
-    "INSERT INTO messages (id, conversation_id, role, content, model, agent_type, tokens_in, tokens_out, latency_ms, artifacts) VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, ?)",
-  ).bind(crypto.randomUUID(), conversationId, userContent, model, agentType, 0, 0, 0, null).run();
-  await env.DB.prepare(
-    "INSERT INTO messages (id, conversation_id, role, content, model, agent_type, tokens_in, tokens_out, latency_ms, artifacts) VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?, ?)",
-  ).bind(crypto.randomUUID(), conversationId, assistant, model, agentType, usage.input_tokens || 0, usage.output_tokens || 0, latency, artifactJson).run();
-  for (const artifact of artifacts) {
-    await env.DB.prepare(
-      "INSERT INTO artifacts (id, conversation_id, type, title, language, content, r2_key, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).bind(crypto.randomUUID(), conversationId, artifact?.type || "code", artifact?.title || null, artifact?.language || null, artifact?.content || null, artifact?.r2_key || null, userId).run();
-  }
-  await env.DB.prepare("UPDATE conversations SET updated_at = datetime('now') WHERE id = ?").bind(conversationId).run();
+interface HistoryEntry extends Turn { id: string }
+const HISTORY_KEY = "chat:history";
+const MAX_HISTORY = 48;
+
+/** The conversation lives in the object's own storage, not in agent state, because state is sent to every open tab on each change. */
+function readHistory(agent: AgentLike): HistoryEntry[] {
+  return agentStorage(agent).kv.get(HISTORY_KEY) ?? [];
+}
+
+function writeHistory(agent: AgentLike, history: HistoryEntry[]): void {
+  agentStorage(agent).kv.put(HISTORY_KEY, history.slice(-MAX_HISTORY));
+}
+
+/** Puts an answer right after its question. Read and written in one step, so two tabs cannot overwrite each other; after a Clear the question is gone and the answer is not kept. */
+function recordAnswer(agent: AgentLike, questionId: string, content: string): void {
+  const history = readHistory(agent);
+  const at = history.findIndex((entry) => entry.id === questionId);
+  if (at < 0) return;
+  history.splice(at + 1, 0, { id: crypto.randomUUID(), role: "assistant", content });
+  writeHistory(agent, history);
 }
 
 /** Same size limit as /api/chat. */
 const MAX_MESSAGE_CHARS = 8000;
-const MAX_IMAGES = 4;
 
 /** Closes every socket of this agent whose session has ended, idle ones included, since state updates go to all of them. */
 async function closeEndedSessions(agent: AgentLike): Promise<void> {
@@ -133,88 +119,50 @@ async function handleAgentMessage(agent: AgentLike, conn: any, message: WSMessag
   try { msg = typeof message === "string" ? JSON.parse(message) : message; }
   catch { conn.send(JSON.stringify({ type: "error", error: "Invalid message" })); return; }
 
-  if (msg.type === "clear") { saveState(agent, { history: [] }); conn.send(JSON.stringify({ type: "cleared" })); return; }
-  if (msg.type === "history") { conn.send(JSON.stringify({ type: "history", messages: agent.state?.history || [] })); return; }
-  if (msg.type !== "chat") return;
+  const send = (data: Record<string, unknown>) => { try { conn.send(JSON.stringify(data)); } catch { /* the tab is gone; the answer is still saved */ } };
+  if (msg?.type === "clear") { writeHistory(agent, []); send({ type: "cleared" }); return; }
+  if (msg?.type === "history") { send({ type: "history", messages: readHistory(agent).map(({ role, content }) => ({ role, content })) }); return; }
+  if (msg?.type !== "chat") return;
 
   const { content, conversationId, images, model, stream } = msg;
-  if (!content || typeof content !== "string") { conn.send(JSON.stringify({ type: "error", error: "content required" })); return; }
-  if (content.length > MAX_MESSAGE_CHARS) { conn.send(JSON.stringify({ type: "error", error: "message too long" })); return; }
-  if (images !== undefined && images !== null && (!Array.isArray(images) || images.length > MAX_IMAGES || images.some((u: unknown) => typeof u !== "string"))) { conn.send(JSON.stringify({ type: "error", error: `images must be a list of at most ${MAX_IMAGES}` })); return; }
-  if (!(await checkRateLimit(agent.env, `user:${agent.state?.userId}`, agent.agentType)).allowed) { conn.send(JSON.stringify({ type: "error", error: "Hourly message limit reached. Try again later." })); return; }
-  const history = (agent.state?.history || []) as any[];
-  const tools = getToolsForAgent(agent.agentType);
-  const route = resolveChatModel({ agent: agent.agentType, requestedModel: model, hasImages: Array.isArray(images) && images.length > 0 });
-  const selectedModel = route.model;
-  const messages: any[] = [{ role: "system", content: `${agent.systemPrompt}\n${OUTSIDE_TEXT_RULE}` }, ...history.slice(-24)];
-  messages.push(images?.length
-    ? { role: "user", content: [{ type: "text", text: content }, ...images.map((u: string) => ({ type: "image_url", image_url: { url: u } }))] }
-    : { role: "user", content });
+  if (!content || typeof content !== "string") return send({ type: "error", error: "content required" });
+  if (content.length > MAX_MESSAGE_CHARS) return send({ type: "error", error: "message too long" });
+  const badImages = imagesError(images);
+  if (badImages) return send({ type: "error", error: badImages });
+  const userId: string = agent.state.userId;
+  if (!(await checkRateLimit(agent.env, `user:${userId}`, agent.agentType)).allowed) return send({ type: "error", error: "Hourly message limit reached. Try again later." });
 
-  if (stream) {
-    const allArtifacts: any[] = [];
-    const start = Date.now();
-    await streamChat({
-      model: selectedModel,
+  const route = resolveChatModel({ agent: agent.agentType, requestedModel: model, hasImages: images?.length > 0 });
+  const started = Date.now();
+  const earlier = answeredTurns(readHistory(agent));
+  const question: HistoryEntry = { id: crypto.randomUUID(), role: "user", content };
+  writeHistory(agent, [...readHistory(agent), question]);
+  // conversationId comes from the client: only write into a conversation this user owns.
+  let keep = false;
+  const asked = !conversationId || (await trySave(async () => {
+    keep = typeof conversationId === "string" && (await ownsConversation(agent.env, userId, conversationId));
+    if (keep) await saveQuestion(agent.env, conversationId, content, agent.agentType, route.model);
+  }));
+  try {
+    const answer = await streamChat({
+      model: route.model,
       systemPrompt: agent.systemPrompt,
-      messages: messages.slice(1),
+      messages: [...earlier, { role: "user", content, images }],
       agentType: agent.agentType,
       env: agent.env,
-      userId: agent.state?.userId,
+      userId,
       storage: agentStorage(agent),
-      onToken: (t) => conn.send(JSON.stringify({ type: "stream_token", token: t })),
-      onToolCall: (tool, args) => conn.send(JSON.stringify({ type: "tool_call", tool, args })),
-      onToolResult: (tool, result) => conn.send(JSON.stringify({ type: "tool_result", tool, result: String(result).slice(0, 500) })),
-      onArtifact: (a) => { allArtifacts.push(a); conn.send(JSON.stringify({ type: "artifact", artifact: a })); },
-      onComplete: async (fullText, usage) => {
-        const latency = Date.now() - start;
-        saveState(agent, { history: [...history, { role: "user", content }, { role: "assistant", content: fullText }].slice(-48) });
-        await persistTurn(agent.env, agent.state?.userId, conversationId, content, fullText, selectedModel, agent.agentType, usage, latency, allArtifacts);
-        conn.send(JSON.stringify({ type: "response", content: fullText, model: selectedModel, agent: agent.agentType, route: route.reason, downgraded: route.downgraded, latency_ms: latency, artifacts: allArtifacts, usage, streamed: true }));
-      },
-      onError: (error) => conn.send(JSON.stringify({ type: "error", error: String(error) })),
+      onToken: stream ? (token) => send({ type: "stream_token", token }) : undefined,
+      onToolCall: (tool, args) => send({ type: "tool_call", tool, args }),
+      onToolResult: (tool, result) => send({ type: "tool_result", tool, result }),
+      onArtifact: (artifact) => send({ type: "artifact", artifact }),
     });
-    return;
+    const latency = Date.now() - started;
+    recordAnswer(agent, question.id, answer.text);
+    const saved = asked && (!keep || (await trySave(() => saveAnswer(agent.env, userId, conversationId, agent.agentType, { ...answer, latency }))));
+    send({ type: "response", content: answer.text, model: answer.model, agent: agent.agentType, route: answer.model === route.model ? route.reason : "fallback", downgraded: route.downgraded, latency_ms: latency, artifacts: answer.artifacts, usage: answer.usage, ...(stream ? { streamed: true } : {}), ...(answer.incomplete ? { incomplete: answer.incomplete } : {}), ...(saved ? {} : { saved }) });
+  } catch (error) {
+    if (!(error instanceof ChatError)) console.error("Agent message failed:", error);
+    send({ type: "error", error: error instanceof ChatError ? error.message : "Something went wrong while answering. Try again in a moment." });
   }
-
-  const guard = new TurnGuard(messages.slice(1).map(messageText));
-  let rounds = 5;
-  let currentMessages = messages;
-  const allArtifacts: any[] = [];
-  while (rounds-- > 0) {
-    const start = Date.now();
-    const result = await agent.env.AI.run(selectedModel, {
-      messages: currentMessages,
-      tools: tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } })),
-      max_tokens: 4096,
-      temperature: 0.4,
-    });
-    const latency = Date.now() - start;
-    const toolCalls = aiToolCalls(result);
-    if (toolCalls?.length) {
-      const toolResults: any[] = [];
-      for (const tc of toolCalls) {
-        const fnName = tc.function?.name || tc.name;
-        let fnArgs: any;
-        try { fnArgs = typeof tc.function?.arguments === "string" ? JSON.parse(tc.function.arguments) : tc.function?.arguments || tc.arguments || {}; }
-        catch { conn.send(JSON.stringify({ type: "error", error: "Invalid tool arguments" })); return; }
-        conn.send(JSON.stringify({ type: "tool_call", tool: fnName, args: fnArgs }));
-        const refused = guard.refusal(fnName, fnArgs);
-        const tr = refused ? { result: refused } : await executeTool(fnName, fnArgs, agent.env, { storage: agentStorage(agent), userId: agent.state?.userId });
-        if ("artifact" in tr && tr.artifact) { allArtifacts.push(tr.artifact); conn.send(JSON.stringify({ type: "artifact", artifact: tr.artifact })); }
-        const text = String(tr.result ?? "");
-        toolResults.push({ role: "tool", name: fnName, content: refused ? text : guard.record(fnName, fnArgs, text), tool_call_id: tc.id });
-        conn.send(JSON.stringify({ type: "tool_result", tool: fnName, result: text.slice(0, 500) }));
-      }
-      currentMessages = [...currentMessages, { role: "assistant", content: aiResponseText(result), tool_calls: toolCalls }, ...toolResults];
-      continue;
-    }
-    const responseText = aiResponseText(result);
-    saveState(agent, { history: [...history, { role: "user", content }, { role: "assistant", content: responseText }].slice(-48) });
-    const usage = { input_tokens: (result as any).usage?.prompt_tokens || 0, output_tokens: (result as any).usage?.completion_tokens || 0 };
-    await persistTurn(agent.env, agent.state?.userId, conversationId, content, responseText, selectedModel, agent.agentType, usage, latency, allArtifacts);
-    conn.send(JSON.stringify({ type: "response", content: responseText, model: selectedModel, agent: agent.agentType, route: route.reason, downgraded: route.downgraded, latency_ms: latency, artifacts: allArtifacts, usage }));
-    return;
-  }
-  conn.send(JSON.stringify({ type: "error", error: "Maximum tool calling rounds exceeded" }));
 }

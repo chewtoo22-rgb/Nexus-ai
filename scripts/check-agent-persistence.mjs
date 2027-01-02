@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 
-const source = readFileSync("src/agents.ts", "utf8");
+const source = readFileSync("src/conversations.ts", "utf8");
 const insertPattern = /INSERT INTO messages \(id, conversation_id, role, content, model, agent_type, tokens_in, tokens_out, latency_ms, artifacts\)/;
 const bindPattern = /agentType, 0, 0, 0, null\)\.run\(\)/;
 
